@@ -47,6 +47,11 @@ object Prefs {
         get() = if (::sp.isInitialized) sp.getBoolean("useseq", true) else true
         set(v) { sp.edit().putBoolean("useseq", v).apply() }
 
+    /** Seq เป็นตัวหาข้อความหลัก (ML Kit เหลือหน้าที่อ่านตัวอักษรจากกล่องที่ Seq ตัดให้) ; ปิด = แบบเดิม ML Kit หากล่อง + Seq เสริม */
+    var seqFirst: Boolean
+        get() = if (::sp.isInitialized) sp.getBoolean("seqfirst", true) else true
+        set(v) { sp.edit().putBoolean("seqfirst", v).apply() }
+
     /** อ่านจากขวาไปซ้าย (มังงะญี่ปุ่น) ; ปิด = เว็บตูน/มังฮวา อ่านซ้ายไปขวา */
     var rtl: Boolean
         get() = if (::sp.isInitialized) sp.getBoolean("rtl", false) else false

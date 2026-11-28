@@ -169,6 +169,8 @@ class MainActivity : Activity() {
             addView(section("การแสดงผล"))
             addView(toggleRow("รวมบรรทัดในกรอบคำพูด", "รวมข้อความในกรอบเดียวกันก่อนแปล ได้ประโยคที่สมบูรณ์ขึ้น", Prefs.merge) { Prefs.merge = it })
             addView(line(), LinearLayout.LayoutParams(-1, 1))
+            addView(toggleRow("Seq เป็นตัวหาข้อความหลัก", "Seq หากล่อง/บรรทัด/ลำดับอ่านเอง แล้วให้ ML Kit อ่านตัวอักษรจากกล่องที่ตัดมาทีละกล่อง (ปิด = ML Kit หากล่องเอง)", Prefs.seqFirst) { Prefs.seqFirst = it })
+            addView(line(), LinearLayout.LayoutParams(-1, 1))
             addView(toggleRow("ตัวเรียงบริบท (Sequencer)", "สแกนตัวอักษรเองเพื่อหาข้อความที่ ML Kit มองไม่เห็น และเรียงลำดับอ่านทั้งหน้า", Prefs.useSeq) { Prefs.useSeq = it })
             addView(line(), LinearLayout.LayoutParams(-1, 1))
             addView(toggleRow("อ่านจากขวาไปซ้าย", "สำหรับมังงะญี่ปุ่น (เว็บตูน/มังฮวาปิดไว้)", Prefs.rtl) { Prefs.rtl = it })

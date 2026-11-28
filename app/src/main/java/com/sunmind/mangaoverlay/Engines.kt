@@ -11,7 +11,9 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -61,6 +63,7 @@ object Ocr {
     private class Fit(val r: Rect, val bg: Int)
 
     suspend fun run(bmp: Bitmap, scope: CoroutineScope, minTop: Int = 0): Found {
+        if (Prefs.seqFirst) return runSeqFirst(bmp, scope, minTop)
         val none = Found(emptyList(), CompletableDeferred<Map<String, String?>>(emptyMap()))
         // ML Kit หาบรรทัดข้อความ || Seq สแกนตัวอักษรเอง (เริ่มพร้อมกัน)
         val seqJob = scope.async(Dispatchers.Default) { if (Prefs.useSeq) seqScan(bmp) else emptyList() }
@@ -82,6 +85,81 @@ object Ocr {
                 Found(items, tr, if (cut[0] == Int.MAX_VALUE) -1 else cut[0], cut[1])
             } catch (e: CancellationException) { throw e } catch (e: Exception) { none }
         }
+    }
+
+    /**
+     * โหมด Seq เป็นหลัก: Seq หากล่องข้อความ/บรรทัด/ลำดับอ่านเองทั้งหมด (ML Kit ไม่ได้หากรอบอีกต่อไป)
+     * ML Kit ทำหน้าที่เดียวคือ "อ่านตัวอักษร" จากภาพที่ Seq ตัดมาทีละกล่อง (Seq ไม่มีตัวอ่านตัวอักษร)
+     * ลำดับ: Seq หากล่อง -> รวมกล่องในกรอบเดียวกัน -> อ่านทีละกล่อง (+โหวตหลายแบบถ้าไม่มั่นใจ) -> แปล || หากรอบคำพูด -> วางทับ
+     */
+    private suspend fun runSeqFirst(bmp: Bitmap, scope: CoroutineScope, minTop: Int): Found {
+        val none = Found(emptyList(), CompletableDeferred<Map<String, String?>>(emptyMap()))
+        return withContext(Dispatchers.Default) {
+            try {
+                val w = bmp.width; val h = bmp.height
+                val sb = seqScan(bmp)
+                if (sb.isEmpty()) return@withContext none
+                val px = IntArray(w * h); bmp.getPixels(px, 0, w, 0, 0, w, h)
+                val img = Img(px, w, h)
+                val cut = intArrayOf(Int.MAX_VALUE, -1)
+                val raw = ArrayList<Blk>()
+                for (s in sb) {
+                    if (s.glyphs < 3 || s.r.top < minTop) continue
+                    val r = s.r
+                    // กล่องที่ถูกขอบภาพตัด = ได้ครึ่งเดียว รอให้เลื่อนเข้ามาเต็มกล่องแล้วค่อยอ่าน (จดไว้ให้ strip รอบถัดไปครอบทั้งก้อน)
+                    val cb = r.bottom >= h - 2; val ct = r.top <= 1
+                    if (cb || ct || r.left <= 1 || r.right >= w - 1) {
+                        if (r.left > 1 && r.right < w - 1) {
+                            if (cb) cut[0] = min(cut[0], r.top)
+                            if (ct) cut[1] = max(cut[1], r.bottom)
+                        }
+                        continue
+                    }
+                    val e = max(2, s.lh / 6)
+                    fun pad(a: Rect) = Rect(a.left - e, a.top - e, a.right + e, a.bottom + e)
+                    raw.add(Blk(pad(r), "", s.lh, 0f, s.lines.map { pad(it) }))
+                }
+                // รวมก่อนอ่าน (merge ใช้แค่ตำแหน่ง) จะได้อ่านทั้งกรอบคำพูดเป็นประโยคเดียว
+                val boxes = (if (Prefs.merge) merge(img, raw) else raw).take(40)
+                val read = readAll(bmp, boxes)
+                val bl = Seq.order(refine(bmp, read, 12).filter { valid(it) },
+                    { intArrayOf(it.r.left, it.r.top, it.r.right, it.r.bottom) }, false, Prefs.rtl)
+                val texts = bl.map { normalize(it.text) }
+                val d = texts.distinct()
+                val tr = scope.async(Dispatchers.IO) { d.zip(Translator.translate(d)).toMap() }
+                val items = bl.mapIndexed { i, b -> async { toItem(img, b, texts[i]) } }.awaitAll()
+                Found(items, tr, if (cut[0] == Int.MAX_VALUE) -1 else cut[0], cut[1])
+            } catch (e: CancellationException) { throw e } catch (e: Exception) { none }
+        }
+    }
+
+    /** อ่านตัวอักษรของแต่ละกล่องจากภาพที่ตัดมา (ขยายให้ตัวอักษรสูง ~100px) ขนาน 3 งาน */
+    private suspend fun readAll(bmp: Bitmap, bl: List<Blk>): List<Blk> = coroutineScope {
+        val sem = Semaphore(3)
+        bl.map { b -> async { sem.withPermit { read1(bmp, b) } } }.awaitAll()
+    }
+
+    private suspend fun read1(bmp: Bitmap, b: Blk): Blk {
+        val cr = crop(bmp, b.r) ?: return b
+        val sc = (96f / max(b.lh, 1)).toInt().coerceIn(2, 4).coerceAtMost(max(1, 2400 / cr.second))
+        val src = try { Bitmap.createBitmap(cr.first, cr.second, cr.third, Bitmap.Config.ARGB_8888) } catch (e: Exception) { return b }
+        val big = try { if (sc > 1) Bitmap.createScaledBitmap(src, cr.second * sc, cr.third * sc, true) else src } catch (e: Exception) { src }
+        if (big !== src) src.recycle()
+        val t = try { rec.process(InputImage.fromBitmap(big, 0)).await() }
+                catch (e: CancellationException) { big.recycle(); throw e } catch (e: Exception) { null }
+        big.recycle()
+        val tt = t ?: return b
+        val ls = tt.textBlocks.flatMap { it.lines }
+        if (ls.isEmpty()) return b
+        val s = clean(tt.textBlocks.joinToString(" ") { it.text })
+        return Blk(b.r, s, b.lh, ls.map { it.confidence }.average().toFloat(), b.lines)
+    }
+
+    /** ผ่านด่านขั้นต่ำ: ไม่ใช่ขยะ/ตัวเลขล้วน/ลายน้ำ และ OCR มั่นใจพอ */
+    private fun valid(b: Blk): Boolean {
+        val core = b.text.filter { it.isLetter() }
+        return !(core.length < 2 && core != "I" && core != "A") && !noLetterRe.matches(b.text) &&
+            !junkRe.containsMatchIn(b.text) && b.conf >= 0.35f
     }
 
     /** Context Sequencer บนภาพย่อ (กว้างไม่เกิน 1000px) : คืนกล่องข้อความเรียงลำดับอ่าน ในพิกัดของ bmp */
@@ -170,9 +248,9 @@ object Ocr {
      * OCR ซ้ำด้วยภาพที่เราแยกตัวอักษรออกจากพื้นเอง (Bin.variants) หลายแบบ แล้วโหวต:
      * คะแนน = สัดส่วนคำจริง + มั่นใจของ OCR + ความสอดคล้องกับผลแบบอื่น ; จากนั้นแก้คำเพี้ยนด้วย Spell
      */
-    private suspend fun refine(bmp: Bitmap, bl: List<Blk>): List<Blk> {
-        // อ่านซ้ำด้วย ML Kit หลายแบบ (หนัก) จำกัด 5 บล็อก/หน้า
-        var budget = 5
+    private suspend fun refine(bmp: Bitmap, bl: List<Blk>, budget0: Int = 5): List<Blk> {
+        // อ่านซ้ำด้วย ML Kit หลายแบบ (หนัก) จำกัด 5 บล็อก/หน้า (โหมด Seq เป็นหลักให้ 12 เพราะทุกกล่องมาจาก Seq)
+        var budget = budget0
         val out = ArrayList<Blk>(bl.size)
         for (b in bl) {
             val s0 = score(b.text)
