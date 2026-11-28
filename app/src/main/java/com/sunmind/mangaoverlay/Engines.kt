@@ -28,11 +28,10 @@ import kotlin.math.min
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-/** patch = ภาพกรอบคำพูดที่ MI-GAN ลบตัวอักษรเดิมแล้ว (ขนาดเท่ากล่องที่วาง) ; null = ใช้สีพื้นทึบ bg แทน */
-class Item(val r: Rect, val text: String, val bg: Int, val bubble: Boolean = false, val patch: Bitmap? = null)
+class Item(val r: Rect, val text: String, val bg: Int, val bubble: Boolean = false)
 
 /** items = กรอบที่พร้อมวาง, tr = คำแปล (เริ่มแปลไปพร้อมกับการหากรอบ จึงมักเสร็จก่อน/พร้อมกัน) */
-class Found(val items: List<Item>, val tr: Deferred<Map<String, String?>>, val better: Deferred<Map<String, String>>? = null,
+class Found(val items: List<Item>, val tr: Deferred<Map<String, String?>>,
             /** y ขอบบนของบล็อกที่ขอบล่างภาพตัดอยู่ (-1 = ไม่มี) ; cutT = y ขอบล่างของบล็อกที่ขอบบนภาพตัดอยู่ — พิกัดของภาพที่ OCR */
             val cutB: Int = -1, val cutT: Int = -1)
 
@@ -56,38 +55,51 @@ object Ocr {
         "such own same other another few little lot lots now let get got go going gonna wanna gotta kinda dunno gotcha lemme gimme ya yo huh heh haha ahh ohh ugh argh " +
         "okay ok yeah yep nope please thanks thank sorry dont doesnt didnt isnt arent wasnt werent wont cant couldnt shouldnt wouldnt").split(' ').toHashSet()
 
-    private class Blk(val r: Rect, val text: String, val lh: Int, val conf: Float = 1f, val lines: List<Rect> = emptyList())
+    private class Blk(val r: Rect, val text: String, val lh: Int, val conf: Float = 1f, val lines: List<Rect> = emptyList(), val orphan: Boolean = false)
+    /** กล่องข้อความจาก Seq (Context Sequencer) ในพิกัดของภาพที่ OCR */
+    private class SB(val r: Rect, val lh: Int, val lines: List<Rect>, val glyphs: Int)
     private class Fit(val r: Rect, val bg: Int)
 
     suspend fun run(bmp: Bitmap, scope: CoroutineScope, minTop: Int = 0): Found {
         val none = Found(emptyList(), CompletableDeferred<Map<String, String?>>(emptyMap()))
-        // แบ่งหน้าที่: ML Kit หาบรรทัดข้อความ  ||  YOLOv8n-bubble หากรอบคำพูด  (เริ่มพร้อมกัน)
-        val detJob = scope.async(Dispatchers.Default) { if (Prefs.useDet && BubbleDet.ready()) BubbleDet.detect(bmp) else emptyList() }
+        // ML Kit หาบรรทัดข้อความ || Seq สแกนตัวอักษรเอง (เริ่มพร้อมกัน)
+        val seqJob = scope.async(Dispatchers.Default) { if (Prefs.useSeq) seqScan(bmp) else emptyList() }
         val t = try { rec.process(InputImage.fromBitmap(bmp, 0)).await() }
                 catch (e: CancellationException) { throw e }   // ห้ามกลืน cancellation
-                catch (e: Exception) { detJob.cancelAndJoin(); return none }
+                catch (e: Exception) { seqJob.cancelAndJoin(); return none }
         return withContext(Dispatchers.Default) {
             try {
                 val w = bmp.width; val h = bmp.height
                 val px = IntArray(w * h); bmp.getPixels(px, 0, w, 0, 0, w, h)
                 val img = Img(px, w, h)
                 val cut = intArrayOf(Int.MAX_VALUE, -1)
-                val bubbles = detJob.await().map { it.r }
-                val bl = refine(bmp, blocks(img, t, minTop, cut, bubbles).take(40))
+                val bl = refine(bmp, blocks(img, t, minTop, cut, seqJob.await()).take(40))
                 val texts = bl.map { normalize(it.text) }
-                // เริ่มแปลทันที ขนานไปกับการหากรอบคำพูด: เครื่องแปลเร็ว (ได้ก่อน) + AI (ถ้าตั้งไว้ ได้ทีหลังแต่ดีกว่า)
+                // เริ่มแปลทันที ขนานไปกับการหากรอบคำพูด
                 val d = texts.distinct()
                 val tr = scope.async(Dispatchers.IO) { d.zip(Translator.translate(d)).toMap() }
-                val better = if (Llm.enabled() && d.isNotEmpty()) scope.async(Dispatchers.IO) { Translator.refine(texts) } else null
-                // แปลกำลังวิ่งอยู่ ; ตรงนี้ลบข้อความเดิมด้วย MI-GAN ขนานกันไปทีละกรอบ (จำกัดต่อหน้า กันช้า)
-                val inpLeft = java.util.concurrent.atomic.AtomicInteger(12)
-                val items = bl.mapIndexed { i, b -> async { toItem(img, b, texts[i], bubbles, inpLeft) } }.awaitAll()
-                Found(items, tr, better, if (cut[0] == Int.MAX_VALUE) -1 else cut[0], cut[1])
+                val items = bl.mapIndexed { i, b -> async { toItem(img, b, texts[i]) } }.awaitAll()
+                Found(items, tr, if (cut[0] == Int.MAX_VALUE) -1 else cut[0], cut[1])
             } catch (e: CancellationException) { throw e } catch (e: Exception) { none }
         }
     }
 
-    private fun blocks(img: Img, t: Text, minTop: Int, cut: IntArray, bubbles: List<Rect>): List<Blk> {
+    /** Context Sequencer บนภาพย่อ (กว้างไม่เกิน 1000px) : คืนกล่องข้อความเรียงลำดับอ่าน ในพิกัดของ bmp */
+    private fun seqScan(bmp: Bitmap): List<SB> {
+        try {
+            val k = if (bmp.width > 1000) 1000f / bmp.width else 1f
+            val sw = max(16, (bmp.width * k).toInt()); val sh = max(16, (bmp.height * k).toInt())
+            val sm = if (k < 1f) Bitmap.createScaledBitmap(bmp, sw, sh, true) else bmp
+            val px = IntArray(sw * sh); sm.getPixels(px, 0, sw, 0, 0, sw, sh)
+            if (sm !== bmp) sm.recycle()
+            val r = Seq.analyze(px, sw, sh, Seq.Opt(rtl = Prefs.rtl))
+            val inv = 1f / k
+            fun rc(a: Seq.R) = Rect((a.x0 * inv).toInt(), (a.y0 * inv).toInt(), (a.x1 * inv).toInt(), (a.y1 * inv).toInt())
+            return r.blocks.map { b -> SB(rc(b), (b.lineH * inv).toInt(), b.lines.map { rc(it) }, b.lines.sumOf { it.glyphs.size }) }
+        } catch (e: CancellationException) { throw e } catch (e: Throwable) { return emptyList() }
+    }
+
+    private fun blocks(img: Img, t: Text, minTop: Int, cut: IntArray, seq: List<SB>): List<Blk> {
         val raw = ArrayList<Blk>()
         for (b in t.textBlocks) {
             val bb = b.boundingBox ?: continue
@@ -109,11 +121,24 @@ object Ocr {
             raw.add(Blk(Rect(bb), s, if (hs.isEmpty()) bb.height() else hs[hs.size / 2], if (b.lines.isEmpty()) 1f else b.lines.map { it.confidence }.average().toFloat(),
                 b.lines.mapNotNull { it.boundingBox }.map { Rect(it) }))
         }
-        val merged = if (Prefs.merge) merge(img, raw, bubbles) else raw
-        return merged.sortedWith(compareBy({ it.r.top }, { it.r.left })).filter { b ->
+        val merged = if (Prefs.merge) merge(img, raw) else raw
+        val kept = merged.sortedWith(compareBy({ it.r.top }, { it.r.left })).filter { b ->
             val core = b.text.filter { it.isLetter() }   // "I?" "A!" "I..." ต้องไม่ถูกทิ้ง (เดิมเทียบทั้งข้อความกับ "I"/"A" เป๊ะ ๆ)
             !(core.length < 2 && core != "I" && core != "A") && !noLetterRe.matches(b.text)
         }
+        if (!Prefs.useSeq) return kept
+        // Seq เจอข้อความที่ ML Kit ไม่เห็นเลย (ฟอนต์แปลก/ตัวสีบนพื้นลาย) -> เพิ่มเป็นบล็อกเปล่า ให้ PP-OCR/อ่านซ้ำใน refine() อ่านจากบรรทัดของ Seq
+        val seen = t.textBlocks.mapNotNull { it.boundingBox }
+        val orphans = seq.filter { s ->
+            s.glyphs >= 4 && s.r.top >= minTop && s.r.left > 1 && s.r.right < img.w - 1 && s.r.top > 1 && s.r.bottom < img.h - 1 &&
+                seen.none { b -> val ox = min(b.right, s.r.right) - max(b.left, s.r.left); val oy = min(b.bottom, s.r.bottom) - max(b.top, s.r.top)
+                    ox > 0 && oy > 0 && ox.toLong() * oy > 0.25 * s.r.width().toLong() * s.r.height() }
+        }.sortedByDescending { it.glyphs }.take(6).map { s ->
+            val e = max(2, s.lh / 6)
+            Blk(Rect(s.r.left - e, s.r.top - e, s.r.right + e, s.r.bottom + e), "", s.lh, 0f, s.lines.map { Rect(it.left - e, it.top - e, it.right + e, it.bottom + e) }, true)
+        }
+        // ลำดับอ่านของทั้งหน้าด้วย XY-cut
+        return Seq.order(kept + orphans, { intArrayOf(it.r.left, it.r.top, it.r.right, it.r.bottom) }, false, Prefs.rtl)
     }
 
     /** สัดส่วนคำที่เป็นคำอังกฤษจริง (พจนานุกรม/stopword) ใช้ตรวจว่า OCR อ่านเป็นขยะไหม */
@@ -131,7 +156,7 @@ object Ocr {
         return 1f - min(1f, Spell.cost(x, y, m.toFloat()) / m)
     }
 
-    private class Cand(val text: String, val conf: Float, val model: Boolean = false)
+    private class Cand(val text: String, val conf: Float)
 
     private fun crop(src: Bitmap, r: Rect): Triple<IntArray, Int, Int>? {
         val x0 = max(0, r.left - 6); val y0 = max(0, r.top - 6); val x1 = min(src.width, r.right + 6); val y1 = min(src.height, r.bottom + 6)
@@ -146,21 +171,15 @@ object Ocr {
      * คะแนน = สัดส่วนคำจริง + มั่นใจของ OCR + ความสอดคล้องกับผลแบบอื่น ; จากนั้นแก้คำเพี้ยนด้วย Spell
      */
     private suspend fun refine(bmp: Bitmap, bl: List<Blk>): List<Blk> {
-        // PP-OCR อ่านทุกบล็อกพร้อมกัน (เบา) : ML Kit = ตัวหาบรรทัด, PP-OCR = ตัวอ่าน แล้วโหวตกัน ;
-        // ส่วนอ่านซ้ำด้วย ML Kit หลายแบบ (หนัก) ยังจำกัด 5 บล็อก/หน้า และทำเฉพาะเมื่อ PP-OCR ก็ยังไม่มั่นใจ
-        val pp: List<Cand?> = if (Prefs.useModel && PpRec.ready())
-            coroutineScope { bl.map { b -> async(Dispatchers.Default) { ppRead(bmp, b) } }.awaitAll() } else bl.map { null }
+        // อ่านซ้ำด้วย ML Kit หลายแบบ (หนัก) จำกัด 5 บล็อก/หน้า
         var budget = 5
         val out = ArrayList<Blk>(bl.size)
-        for ((i, b) in bl.withIndex()) {
-            val s0 = score(b.text); val p = pp[i]
-            val agree = p == null || sim(p.text, b.text) >= 0.85f
-            if (agree && b.conf >= 0.85f && s0 >= 0.6f) { out.add(b); continue }
-            if (p == null && budget <= 0) { out.add(b); continue }
+        for (b in bl) {
+            val s0 = score(b.text)
+            if (b.conf >= 0.85f && s0 >= 0.6f) { out.add(b); continue }
+            if (budget <= 0) { out.add(b); continue }
             val cands = arrayListOf(Cand(b.text, b.conf))
-            if (p != null) cands.add(p)
-            val modelGood = p != null && p.conf >= 0.85f && score(p.text) >= 0.8f
-            if (!modelGood && budget > 0) {
+            if (budget > 0) {
                 budget--
                 val cr = crop(bmp, b.r)
                 if (cr != null) {
@@ -182,22 +201,15 @@ object Ocr {
             }
             val best = cands.maxByOrNull { c ->
                 val agreeC = if (cands.size > 1) cands.filter { it !== c }.map { sim(c.text, it.text) }.average().toFloat() else 0f
-                score(c.text) + 0.5f * c.conf + 0.5f * agreeC + (if (c.model && c.conf >= 0.8f) 0.2f else 0f)
+                score(c.text) + 0.5f * c.conf + 0.5f * agreeC
             }!!
-            out.add(Blk(b.r, spellFix(best.text), b.lh, best.conf, b.lines))
+            out.add(Blk(b.r, spellFix(best.text), b.lh, best.conf, b.lines, b.orphan))
         }
         // ยังเป็นขยะหลังอ่านซ้ำ (หลายคำ ไม่ใช่คำจริงเป็นส่วนใหญ่ มั่นใจต่ำ) = ไม่แปล ดีกว่าแสดงคำแปลมั่ว
-        return out.filter { b -> !(Dict.ready() && wordRe.findAll(b.text).count() >= 3 && score(b.text) < 0.4f && b.conf < 0.75f) }
-    }
-
-    /** โมเดล PP-OCR อ่านทีละบรรทัด (ใช้กรอบบรรทัดจาก ML Kit) : แม่นกับฟอนต์แคบ/เอฟเฟกต์ที่ ML Kit อ่านเป็นขยะ */
-    private fun ppRead(bmp: Bitmap, b: Blk): Cand? {
-        if (b.lines.isEmpty()) return null
-        val rs = b.lines.sortedBy { it.top }.map { PpRec.recognize(bmp, it) }
-        if (!rs.all { it != null }) return null
-        val s = clean(rs.joinToString(" ") { it!!.first })
-        if (s.isBlank() || junkRe.containsMatchIn(s)) return null
-        return Cand(s, rs.map { it!!.second }.average().toFloat(), true)
+        return out.filter { b ->
+            if (b.orphan && (b.text.count { it.isLetter() } < 3 || b.conf < 0.6f || score(b.text) < 0.6f || junkRe.containsMatchIn(b.text))) return@filter false
+            !(Dict.ready() && wordRe.findAll(b.text).count() >= 3 && score(b.text) < 0.4f && b.conf < 0.75f)
+        }
     }
 
     private fun spellFix(s: String): String {
@@ -205,52 +217,9 @@ object Ocr {
         return Spell.fix(s, { w -> w.length <= 2 || w.lowercase() in stop || Dict.lookup(w) != null }, Dict.vocab(), stop)
     }
 
-    private suspend fun toItem(img: Img, b: Blk, text: String, bubbles: List<Rect>, inpLeft: java.util.concurrent.atomic.AtomicInteger): Item {
-        val bi = bubbleOf(b.r, bubbles)
-        // YOLO เจอกรอบ = ใช้ขอบเขตจากโมเดล (ทนกว่า flood-fill เวลากรอบไล่สี/ขอบรั่ว) ; ไม่เจอ = flood-fill แบบเดิม
-        val f = if (!Prefs.fit) null else if (bi >= 0) fitBubble(img, b.r, bubbles[bi]) else fit(img, b.r)
-        val rect = f?.r ?: Rect(b.r)
-        val pd = if (f != null) 0 else 6   // ต้องตรงกับ pd ใน OverlayService.addItems
-        val patch = if (Prefs.useInpaint && Inpaint.ready())
-            patchFor(img, b, Rect(rect.left - pd, rect.top - pd, rect.right + pd, rect.bottom + pd), inpLeft) else null
-        return Item(rect, text, f?.bg ?: bgOf(img, b.r), f != null, patch)
-    }
-
-    /** MI-GAN: ลบบรรทัดข้อความเดิมในกล่อง pr (มาสก์ = กรอบบรรทัดขยายออกเล็กน้อย) ; null = ใช้สีพื้นแทน */
-    private suspend fun patchFor(img: Img, b: Blk, pr: Rect, left: java.util.concurrent.atomic.AtomicInteger): Bitmap? {
-        if (pr.left < 0 || pr.top < 0 || pr.right > img.w || pr.bottom > img.h) return null
-        val cw = pr.width(); val ch = pr.height()
-        if (cw < 24 || ch < 24 || left.getAndDecrement() <= 0) return null
-        val px = IntArray(cw * ch)
-        for (y in 0 until ch) System.arraycopy(img.px, (pr.top + y) * img.w + pr.left, px, y * cw, cw)
-        val e = max(3, (b.lh * 0.25f).toInt())
-        val holes = (if (b.lines.isEmpty()) listOf(b.r) else b.lines).mapNotNull { l ->
-            val r = Rect(l.left - e - pr.left, l.top - e - pr.top, l.right + e - pr.left, l.bottom + e - pr.top)
-            if (r.intersect(0, 0, cw, ch)) r else null
-        }
-        val o = Inpaint.erase(px, cw, ch, holes) ?: return null
-        return Bitmap.createBitmap(o, cw, ch, Bitmap.Config.ARGB_8888)
-    }
-
-    /** กรอบคำพูดที่ YOLO ตรวจได้ที่ครอบจุดกึ่งกลางของ r (เล็กสุดถ้าซ้อนกัน) ; -1 = ไม่มี */
-    private fun bubbleOf(r: Rect, bubbles: List<Rect>): Int {
-        var best = -1; var ba = Long.MAX_VALUE
-        for ((i, b) in bubbles.withIndex()) if (b.contains(r.centerX(), r.centerY())) {
-            val a = b.width().toLong() * b.height(); if (a < ba) { ba = a; best = i }
-        }
-        return best
-    }
-
-    /** กล่องวางคำแปลจากขอบเขตกรอบของ YOLO : กรอบสี่เหลี่ยมใช้เกือบเต็ม วงรีใช้ส่วนใน (0.88) แล้วสมมาตรรอบข้อความเหมือน fit() */
-    private fun fitBubble(img: Img, t: Rect, bb: Rect): Fit {
-        val hw = (bb.width() / 2f * 0.88f).toInt(); val hh = (bb.height() / 2f * 0.88f).toInt()
-        val r = Rect(bb.centerX() - hw, bb.centerY() - hh, bb.centerX() + hw, bb.centerY() + hh)
-        r.union(Rect(t.left - 4, t.top - 4, t.right + 4, t.bottom + 4))
-        if (!r.intersect(bb)) r.set(t)
-        val ex = min(t.left - r.left, r.right - t.right).coerceAtLeast(0)
-        val ey = min(t.top - r.top, r.bottom - t.bottom).coerceAtLeast(0)
-        r.set(t.left - ex, t.top - ey, t.right + ex, t.bottom + ey)
-        return Fit(r, bgOf(img, t))
+    private fun toItem(img: Img, b: Blk, text: String): Item {
+        val f = if (Prefs.fit) fit(img, b.r) else null
+        return Item(f?.r ?: Rect(b.r), text, f?.bg ?: bgOf(img, b.r), f != null)
     }
 
     /** แก้ที่ OCR อ่านผิดบ่อยในฟอนต์มังงะ */
@@ -270,11 +239,11 @@ object Ocr {
     }
 
     // ---------- รวมบล็อกที่อยู่ในกรอบคำพูดเดียวกัน ----------
-    private fun merge(img: Img, a: List<Blk>, bubbles: List<Rect>): List<Blk> {
+    private fun merge(img: Img, a: List<Blk>): List<Blk> {
         val n = a.size
         val p = IntArray(n) { it }
         fun f(x: Int): Int { var y = x; while (p[y] != y) { p[y] = p[p[y]]; y = p[y] }; return y }
-        for (i in 0 until n) for (j in i + 1 until n) if (same(img, a[i], a[j], bubbles)) p[f(i)] = f(j)
+        for (i in 0 until n) for (j in i + 1 until n) if (same(img, a[i], a[j])) p[f(i)] = f(j)
         return (0 until n).groupBy { f(it) }.values.map { g ->
             val m = g.map { a[it] }.sortedBy { it.r.top }
             val r = Rect(m[0].r)
@@ -283,10 +252,7 @@ object Ocr {
         }
     }
 
-    private fun same(img: Img, a: Blk, b: Blk, bubbles: List<Rect>): Boolean {
-        // YOLO ชี้ชัดทั้งคู่ = กรอบเดียวกันก็รวม คนละกรอบก็ไม่รวม (ไม่ต้องเดาจากระยะห่าง/เส้นขอบ)
-        val ba = bubbleOf(a.r, bubbles); val bb = bubbleOf(b.r, bubbles)
-        if (ba >= 0 && bb >= 0) return ba == bb
+    private fun same(img: Img, a: Blk, b: Blk): Boolean {
         val u = if (a.r.top <= b.r.top) a else b
         val d = if (u === a) b else a
         val lo = min(u.lh, d.lh).coerceAtLeast(1)
@@ -538,7 +504,6 @@ private suspend fun <T> Task<T>.await(): T = suspendCancellableCoroutine { c ->
 
 /**
  * ลำดับการแปล (เร็ว): ตารางวลีมังงะ -> แคช -> Google -> Bing/Edge -> ML Kit ออฟไลน์ -> พจนานุกรม
- * แล้ว refine(): AI (ถ้าตั้งไว้) แปลทั้งหน้าพร้อมบริบท ได้สำนวนมังงะและความแม่นยำสูงสุด แทนที่ผลเร็วเมื่อเสร็จ
  * ทุกชั้นมีตัวสำรอง จึงพยายามให้ทุกกรอบมีคำแปลเสมอ
  */
 object Translator {
@@ -546,7 +511,6 @@ object Translator {
     private lateinit var app: Context
     @Volatile var onStatus: ((String) -> Unit)? = null
     private val cache = LruCache<String, String>(5000)
-    private val aiSet: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private fun newClient() = Translation.getClient(TranslatorOptions.Builder()
         .setSourceLanguage(TranslateLanguage.ENGLISH).setTargetLanguage(TranslateLanguage.THAI).build())
     @Volatile private var client: com.google.mlkit.nl.translate.Translator? = null
@@ -568,7 +532,7 @@ object Translator {
     fun init(ctx: Context) {
         app = ctx.applicationContext
         val g = Prefs.glossary + "|" + Prefs.mangaStyle
-        if (g != glKey) { cache.evictAll(); aiSet.clear(); glKey = g; loadDisk(g) }
+        if (g != glKey) { cache.evictAll(); glKey = g; loadDisk(g) }
     }
 
     private fun sig(g: String) = "#" + (g.hashCode() * 31 + CACHE_VER)
@@ -580,9 +544,9 @@ object Translator {
             val lines = f.readLines()
             if (lines.firstOrNull() != sig(g)) return
             for (k in 1 until lines.size) {
-                var l = lines[k]; val ai = l.startsWith("*"); if (ai) l = l.substring(1)
+                var l = lines[k]; if (l.startsWith("*")) l = l.substring(1)   // แคชรุ่นเก่าเคยมีเครื่องหมาย * (ผลจาก AI)
                 val i = l.indexOf('\t')
-                if (i > 0) { val key = l.substring(0, i); cache.put(key, l.substring(i + 1)); if (ai) aiSet.add(key) }
+                if (i > 0) { val key = l.substring(0, i); cache.put(key, l.substring(i + 1)) }
             }
         } catch (e: Exception) { }
     }
@@ -593,7 +557,6 @@ object Translator {
             val e = cache.snapshot().entries.toList().takeLast(2000)
             val sb = StringBuilder(sig(k0)).append('\n')
             for ((k, v) in e) if ('\t' !in k && '\n' !in k && '\t' !in v && '\n' !in v) {
-                if (k in aiSet) sb.append('*')
                 sb.append(k).append('\t').append(v).append('\n')
             }
             val tmp = File(app.filesDir, "tr_cache.tmp"); tmp.writeText(sb.toString())
@@ -601,12 +564,11 @@ object Translator {
         } catch (e: Exception) { }
     }
 
-    /** ปล่อยโมเดล/ตัวแปลเมื่อปิดบริการ (init ครั้งถัดไปจะสร้างใหม่เอง) */
+    /** ปล่อยตัวแปลเมื่อปิดบริการ (init ครั้งถัดไปจะสร้างใหม่เอง) */
     @Synchronized fun close() {
         onStatus = null
         saveDisk()
         client?.close(); client = null; offlineReady = false
-        PpRec.close(); BubbleDet.close(); Inpaint.close()
     }
     private fun status(m: String) { onStatus?.invoke(m) }
     private fun setEngine(e: String) { if (e != lastEngine) { lastEngine = e; status("แปลด้วย: $e") } }
@@ -614,9 +576,6 @@ object Translator {
 
     suspend fun warmUp() = coroutineScope {
         launch(Dispatchers.IO) { Dict.load(app) }
-        launch(Dispatchers.IO) { if (Prefs.useModel && PpRec.installed(app) && !PpRec.load(app)) status("โมเดลอ่านตัวอักษรโหลดไม่ได้ (${PpRec.lastErr})") }
-        launch(Dispatchers.IO) { if (Prefs.useDet && BubbleDet.installed(app) && !BubbleDet.load(app)) status("YOLO โหลดไม่ได้ (${BubbleDet.lastErr})") }
-        launch(Dispatchers.IO) { if (Prefs.useInpaint && Inpaint.installed(app) && !Inpaint.load(app)) status("MI-GAN โหลดไม่ได้ (${Inpaint.lastErr})") }
         launch(Dispatchers.IO) { callRetry("hi") }
         launch(Dispatchers.IO) { edgeToken(false) }
         launch {
@@ -627,7 +586,7 @@ object Translator {
         }
     }
 
-    /** แปลเร็ว (ไม่ใช้ AI) strict = ไม่ใช้พจนานุกรมแปลทีละคำกับประโยคยาว force = ลองตัวแปลที่เคยพักไว้ใหม่ */
+    /** แปล strict = ไม่ใช้พจนานุกรมแปลทีละคำกับประโยคยาว force = ลองตัวแปลที่เคยพักไว้ใหม่ */
     suspend fun translate(src: List<String>, strict: Boolean = true, force: Boolean = false): List<String?> = withContext(Dispatchers.IO) {
         val res = HashMap<String, String>()
         val miss = ArrayList<String>()
@@ -642,31 +601,6 @@ object Translator {
             miss.chunked(12).map { ch -> async { runChain(ch, strict) } }.awaitAll().forEach { res.putAll(it) }
         }
         src.map { res[it]?.takeIf { t -> t.isNotBlank() } }
-    }
-
-    private val aiGate = kotlinx.coroutines.sync.Mutex()
-
-    /** แปลด้วย AI ทั้งหน้าพร้อมบริบท คืนเฉพาะที่สำเร็จ (ผลถูกเก็บลงแคชแทนผลของเครื่องแปลเร็ว) */
-    suspend fun refine(src: List<String>): Map<String, String> = withContext(Dispatchers.IO) {
-        val out = HashMap<String, String>()
-        if (!Llm.enabled()) return@withContext out
-        val all = src.distinct().filter { !(Prefs.mangaStyle && Manga.phrase(it) != null) }
-        val need = ArrayList<String>()
-        for (s in all) { val c = cache.get(s); if (c != null && s in aiSet) out[s] = c else need.add(s) }
-        if (need.isEmpty()) return@withContext out
-        aiGate.withLock {
-            for (ch in need.chunked(30)) {
-                var r: List<String>? = null
-                for (attempt in 0..1) { r = Llm.translate(ch); if (r != null) break; delay(400) }
-                if (r == null) { status("AI แปลไม่ได้ (${Llm.lastErr}) ใช้ผลจากเครื่องแปลแทน"); continue }
-                for (k in ch.indices) {
-                    val t = Glossary.post(r[k])
-                    if (t.isNotBlank()) { out[ch[k]] = t; cache.put(ch[k], t); aiSet.add(ch[k]) }
-                }
-            }
-        }
-        if (out.isNotEmpty()) { setEngine("AI"); val now = System.currentTimeMillis(); if (now - lastSave > 10000) { lastSave = now; saveDisk() } }
-        out
     }
 
     private suspend fun runChain(chunk: List<String>, strict: Boolean): Map<String, String> {
