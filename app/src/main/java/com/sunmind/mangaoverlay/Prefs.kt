@@ -70,6 +70,16 @@ object Prefs {
         get() = sp.getString("inpurl", "") ?: ""
         set(v) { sp.edit().putString("inpurl", v.trim()).apply() }
 
+    /** Context Sequencer (Seq.kt): หาข้อความที่ ML Kit มองไม่เห็น + เรียงลำดับอ่านทั้งหน้า */
+    var useSeq: Boolean
+        get() = if (::sp.isInitialized) sp.getBoolean("useseq", true) else true
+        set(v) { sp.edit().putBoolean("useseq", v).apply() }
+
+    /** อ่านจากขวาไปซ้าย (มังงะญี่ปุ่น) ; ปิด = เว็บตูน/มังฮวา อ่านซ้ายไปขวา */
+    var rtl: Boolean
+        get() = if (::sp.isInitialized) sp.getBoolean("rtl", false) else false
+        set(v) { sp.edit().putBoolean("rtl", v).apply() }
+
     var glossary: String
         get() = if (::sp.isInitialized) sp.getString("glossary", "") ?: "" else ""
         set(v) { sp.edit().putString("glossary", v).apply() }
@@ -79,20 +89,4 @@ object Prefs {
         get() = sp.getBoolean("mstyle", true)
         set(v) { sp.edit().putBoolean("mstyle", v).apply() }
 
-    /** ตัวแปลด้วย AI (ไม่บังคับ): 0=ปิด 1=Gemini 2=OpenAI-compatible (Groq/OpenRouter/Ollama ฯลฯ) 3=Claude */
-    var llmProvider: Int
-        get() = sp.getInt("llm_p", 0).coerceIn(0, 3)
-        set(v) { sp.edit().putInt("llm_p", v.coerceIn(0, 3)).apply() }
-
-    var llmKey: String
-        get() = sp.getString("llm_k", "") ?: ""
-        set(v) { sp.edit().putString("llm_k", v.trim()).apply() }
-
-    var llmModel: String
-        get() = sp.getString("llm_m", "") ?: ""
-        set(v) { sp.edit().putString("llm_m", v.trim()).apply() }
-
-    var llmBase: String
-        get() = sp.getString("llm_b", "") ?: ""
-        set(v) { sp.edit().putString("llm_b", v.trim()).apply() }
 }

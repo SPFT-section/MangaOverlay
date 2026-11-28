@@ -53,7 +53,7 @@ class OverlayService : Service() {
     private var px = 0f; private var py = 0f          // ชดเชยความหน่วงของการจับภาพ (คาดการณ์ตามความเร็ว) ใช้เฉพาะตอนแสดงผล
     private var epoch = 0
     private val keeper = PoseKeeper()
-    private var statTotal = 0; private var statDone = 0; private var statAi = false
+    private var statTotal = 0; private var statDone = 0
     private var active = false; private var busy = false; private var lost = false
     // ประวัติท่า (เวลา, tx, ty) ไว้ถดถอยเส้นตรงเพื่อคาดการณ์ท่า ณ เวลาที่กรอบจะขึ้นจอจริง
     private val hT = LongArray(8); private val hX = FloatArray(8); private val hY = FloatArray(8)
@@ -510,7 +510,7 @@ class OverlayService : Service() {
             pendB = if (y1 >= H) (if (found.cutB >= 0) y0 + found.cutB else -1) else (if (pb in 0 until H) pb else -1)
             pendT = if (y0 <= 0) found.cutT else (if (pt in 1..H) pt else -1)
             keeper.subAcc(moved)
-            addItems(Found(found.items.filter { it.r.top >= H * 0.04f }, found.tr, found.better), ps.s, ps.tx, ps.ty, false)
+            addItems(Found(found.items.filter { it.r.top >= H * 0.04f }, found.tr), ps.s, ps.tx, ps.ty, false)
             prune()
         } finally { busy = false; ui(false) }
     }
@@ -518,7 +518,7 @@ class OverlayService : Service() {
     /** items อยู่ในพิกัดหน้าจอ ณ เวลา snapshot (s0,x0,y0) -> แปลงเป็น local; วางกรอบทันที แล้วเติมข้อความไทยเมื่อแปลเสร็จ */
     private suspend fun addItems(f: Found, s0: Float, x0: Float, y0: Float, whole: Boolean, replace: List<View>? = null) {
         val items = f.items
-        if (whole) { statTotal = 0; statDone = 0; statAi = false }
+        if (whole) { statTotal = 0; statDone = 0 }
         if (!active || items.isEmpty()) { replace?.forEach { container.removeView(it) }; return }
         val views = ArrayList<Pair<TextView, Item>>()
         for (item in items) {
@@ -563,7 +563,7 @@ class OverlayService : Service() {
         // สลับกรอบเก่าออกในเฟรมเดียวกับที่กรอบใหม่ขึ้น ไม่มีช่วงว่างให้เห็นต้นฉบับกะพริบ
         replace?.forEach { container.removeView(it) }
         updateMask()
-        // งานที่ไม่ควรค้าง busy: ลองกรอบที่แปลไม่ได้ซ้ำ + รอคำแปลจาก AI (ช้ากว่าแต่ดีกว่า) แล้วแทนที่
+        // งานที่ไม่ควรค้าง busy: ลองกรอบที่แปลไม่ได้ซ้ำ
         scope.launch {
             if (missing.isNotEmpty()) {
                 delay(1200)
@@ -571,13 +571,6 @@ class OverlayService : Service() {
                 val map = missing.map { it.second.text }.distinct().zip(again).toMap()
                 val fill = missing.mapNotNull { (tv, item) -> map[item.text]?.takeIf { it.isNotBlank() }?.let { Pair(tv, it) } }
                 val got = coroutineScope { fill.map { (tv, t) -> async { place(tv, t) } }.awaitAll() }
-                statDone += got.count { it }
-            }
-            val bm = f.better?.let { try { it.await() } catch (e: CancellationException) { throw e } catch (e: Exception) { null } }
-            if (bm != null && bm.isNotEmpty()) {
-                statAi = true
-                val upd = views.mapNotNull { (tv, item) -> bm[item.text]?.let { Pair(tv, it) } }
-                val got = coroutineScope { upd.map { (tv, t) -> async { place(tv, t) } }.awaitAll() }
                 statDone += got.count { it }
             }
             // ยังไม่มีคำแปลจริง ๆ -> เอากรอบออกให้เห็นต้นฉบับ
@@ -588,7 +581,7 @@ class OverlayService : Service() {
 
     private fun report() {
         val pct = if (statTotal == 0) 0 else statDone * 100 / statTotal
-        toast("แปลแล้ว $statDone/$statTotal กรอบ ($pct%) • ตัวแปล: ${if (statAi) "AI + " else ""}${Translator.engine().ifEmpty { "-" }}")
+        toast("แปลแล้ว $statDone/$statTotal กรอบ ($pct%) • ตัวแปล: ${Translator.engine().ifEmpty { "-" }}")
     }
 
     /** ขนาดตัวอักษร (px) ใหญ่ที่สุดที่ข้อความพอดีกรอบ w×h — ทำบน thread พื้นหลัง ไม่แตะ View */
