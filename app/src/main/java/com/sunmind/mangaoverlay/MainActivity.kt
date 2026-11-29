@@ -49,18 +49,11 @@ class MainActivity : Activity() {
     private lateinit var out: TextView
     private lateinit var box: EditText
     private lateinit var gl: EditText
+    private lateinit var colorBox: EditText
     private lateinit var tvPerm: TextView
     private lateinit var tvRun: TextView
     private lateinit var startBtn: TextView
-    private lateinit var llmKeyBox: EditText
-    private lateinit var llmModelBox: EditText
-    private lateinit var llmBaseBox: EditText
-    private lateinit var llmOut: TextView
-    private class ModelRow(val spec: ModelStore.Spec, val urlBox: EditText, val out: TextView)
-    private val modelRows = ArrayList<ModelRow>()
-    private val reqImport = 10   // 10 + ลำดับของโมเดลใน modelRows
-    private lateinit var provChips: List<TextView>
-    private val provNames = listOf("ปิด", "Gemini", "OpenAI-compat", "Claude")
+    private lateinit var tvEngine: TextView
 
     // ---------- ตัวช่วยสร้าง UI ----------
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -101,6 +94,8 @@ class MainActivity : Activity() {
 
     private fun line() = View(this).apply { setBackgroundColor(LINE) }
 
+    private fun divider() = addView(line(), LinearLayout.LayoutParams(-1, 1))
+
     private fun toggleRow(title: String, desc: String, on: Boolean, set: (Boolean) -> Unit): View {
         val sw = Switch(this).apply {
             isChecked = on
@@ -140,13 +135,36 @@ class MainActivity : Activity() {
         }
     }
 
+    /** แถวตัวเลือกแบบชิป ใช้กับค่าที่มีไม่กี่แบบ (โหมดสีตัวอักษร, วิธีลบ, ลำดับการอ่าน) */
+    private fun chipRow(title: String, names: List<String>, cur: Int, set: (Int) -> Unit): View {
+        val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val views = ArrayList<TextView>()
+        names.forEachIndexed { i, n ->
+            val t = TextView(this).apply {
+                text = n; textSize = 13f; setTextColor(Color.WHITE); gravity = Gravity.CENTER; isClickable = true
+                setPadding(dp(4), dp(10), dp(4), dp(10))
+                setOnClickListener {
+                    set(i)
+                    views.forEachIndexed { k, v -> v.background = shape(if (k == i) ACCENT_D else 0xFF10131A.toInt(), 10, LINE) }
+                }
+                background = shape(if (i == cur) ACCENT_D else 0xFF10131A.toInt(), 10, LINE)
+            }
+            views.add(t)
+            chips.addView(t, LinearLayout.LayoutParams(0, -2, 1f).apply { if (i > 0) leftMargin = dp(6) })
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(0, dp(10), 0, dp(2))
+            addView(tv(title, 14f, TXT)); addView(chips, lp(6))
+        }
+    }
+
     // ---------- วงจรชีวิต ----------
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         Prefs.init(this)
         window.statusBarColor = BG; window.navigationBarColor = BG
 
-        tvPerm = tv("", 14f, TXT); tvRun = tv("", 14f, TXT)
+        tvPerm = tv("", 14f, TXT); tvRun = tv("", 14f, TXT); tvEngine = tv("", 13f, SUB)
         startBtn = button("เริ่มแปล", ACCENT_D) { if (OverlayService.running) stopService() else start() }
 
         gl = field(EditText(this).apply {
@@ -161,79 +179,91 @@ class MainActivity : Activity() {
             }
         })
         out = tv("", 16f, TXT).apply { setPadding(0, dp(12), 0, 0); setTextIsSelectable(true) }
-        llmKeyBox = field(EditText(this).apply {
-            hint = "API key"; setSingleLine(); setText(Prefs.llmKey)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        colorBox = field(EditText(this).apply {
+            hint = "#FFFFFF"; setSingleLine()
+            setText(String.format("#%06X", Prefs.textColor and 0xFFFFFF))
+            inputType = InputType.TYPE_CLASS_TEXT
+            setOnFocusChangeListener { _, has -> if (!has) saveColor() }
         })
-        llmModelBox = field(EditText(this).apply { setSingleLine(); setText(Prefs.llmModel) })
-        llmBaseBox = field(EditText(this).apply {
-            hint = "Base URL เช่น https://api.groq.com/openai/v1"; setSingleLine(); setText(Prefs.llmBase)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        })
-        llmOut = tv("", 13f, TXT).apply { setPadding(0, dp(8), 0, 0); setTextIsSelectable(true) }
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(tv("Manga Overlay", 28f, TXT, true))
-            addView(tv("แปลมังงะ อังกฤษ → ไทย แบบลอยทับหน้าจอ", 13f, SUB))
+            addView(tv("แปลมังงะ อังกฤษ → ไทย แบบลอยทับหน้าจอ • ตัวแยกตัวอักษร Context Sequencer", 13f, SUB))
         }
 
         val status = card {
             addView(section("สถานะ"))
-            addView(tvPerm); addView(tvRun, lp(4))
+            addView(tvPerm); addView(tvRun, lp(4)); addView(tvEngine, lp(2))
             addView(startBtn, lp(14))
         }
 
         val display = card {
             addView(section("การแสดงผล"))
             addView(toggleRow("รวมบรรทัดในกรอบคำพูด", "รวมข้อความในกรอบเดียวกันก่อนแปล ได้ประโยคที่สมบูรณ์ขึ้น", Prefs.merge) { Prefs.merge = it })
-            addView(line(), LinearLayout.LayoutParams(-1, 1))
+            divider()
             addView(toggleRow("ขยายกล่องให้พอดีกรอบ", "กล่องคำแปลคลุมกรอบคำพูดทั้งกรอบ", Prefs.fit) { Prefs.fit = it })
-            addView(line(), LinearLayout.LayoutParams(-1, 1))
-            addView(toggleRow("สำนวนมังงะ", "วลีสั้น/คำอุทาน/เสียงประกอบแปลแบบมังงะ และตัดคำสุภาพที่เครื่องแปลใส่เกิน", Prefs.mangaStyle) { Prefs.mangaStyle = it })
-            addView(line(), LinearLayout.LayoutParams(-1, 1))
+            divider()
+            addView(toggleRow("สำนวนมังงะ", "วลีสั้น/คำอุทาน/เสียงประกอบแปลแบบมังงะ", Prefs.mangaStyle) { Prefs.mangaStyle = it })
+            divider()
             addView(toggleRow("ตัวอักษรหนา", "อ่านง่ายขึ้นบนกรอบสีอ่อน", Prefs.bold) { Prefs.bold = it })
-            addView(line(), LinearLayout.LayoutParams(-1, 1))
+            divider()
+            addView(toggleRow("ขอบตัวอักษร", "ใส่ขอบสีตรงข้ามให้อ่านง่ายบนพื้นลายการ์ตูน", Prefs.outline) { Prefs.outline = it })
+            divider()
             addView(toggleRow("สั่นเมื่อแตะปุ่มลอย", "ให้ฟีดแบ็กตอนแตะ แตะสองครั้ง และกดค้าง", Prefs.haptic) { Prefs.haptic = it })
             addView(seekRow("ความทึบของกล่องคำแปล", 40, 100, Prefs.opacity, { "$it%" }) { Prefs.opacity = it })
             addView(seekRow("ขนาดตัวอักษรสูงสุด", 16, 40, Prefs.maxSp, { "$it sp" }) { Prefs.maxSp = it })
+            addView(seekRow("ขนาดตัวอักษรคำแปล", 60, 160, Prefs.fontScale, { "$it%" }) { Prefs.fontScale = it })
+            addView(seekRow("ระยะขอบกล่องคำแปล", 0, 40, Prefs.boxPad, { "$it%" }) { Prefs.boxPad = it })
             addView(seekRow("ชดเชยความหน่วงตอนเลื่อน", 0, 120, Prefs.lead, { "$it ms" }) { Prefs.lead = it })
         }
 
-        val modelCard = card {
-            addView(section("โมเดลในเครื่อง (ONNX, ออฟไลน์) — แบ่งหน้าที่กัน 3 ตัว"))
-            addView(tv("ทำงานต่อกันเป็นสายพาน: YOLO หากรอบคำพูด ขนานกับ ML Kit หาบรรทัด → PP-OCR อ่านตัวอักษร → MI-GAN ลบตัวอักษรเดิมขนานกับการแปล " +
-                "ใส่ลิงก์ .onnx แล้วกดโหลด หรือกด \"เลือกไฟล์\" เพื่อนำเข้าจากเครื่อง ไม่มีโมเดลตัวไหนก็ข้ามตัวนั้นเอง แอปยังใช้งานได้ หลังโหลดเสร็จให้หยุดแล้วเริ่มบริการใหม่", 12f, SUB).apply { setLineSpacing(0f, 1.15f) })
-            addView(modelBlock("1) YOLOv8n-bubble — ตรวจกรอบคำพูด", ModelStore.DET, Prefs.detUrl, "URL YOLOv8n-bubble .onnx",
-                "ใช้กรอบจากโมเดลรวมข้อความกรอบเดียวกัน และกำหนดขอบเขตกล่องคำแปล", Prefs.useDet) { Prefs.useDet = it }, lp(14))
-            addView(modelBlock("2) PP-OCR rec (v4/v5 mobile) — อ่านตัวอักษร", ModelStore.REC, Prefs.modelUrl, "URL โมเดล PP-OCR rec .onnx (เว้นว่าง = v4 ค่าเริ่มต้น)",
-                "อ่านทุกบรรทัดแล้วโหวตกับ ML Kit (ฟอนต์แคบ/เอฟเฟกต์)", Prefs.useModel) { Prefs.useModel = it }, lp(14))
-            addView(modelBlock("3) MI-GAN — ลบตัวอักษรเดิม", ModelStore.INP, Prefs.inpUrl, "URL MI-GAN .onnx (แบบ pipeline อินพุต uint8)",
-                "เติมพื้นหลังกรอบแทนการวางสีทึบทับ (ไม่มีโมเดล = ใช้สีทึบเหมือนเดิม)", Prefs.useInpaint) { Prefs.useInpaint = it }, lp(14))
+        val modes = listOf("auto", "dark", "light", "color")
+        val scan = card {
+            addView(section("ตัวแยกตัวอักษร (เร็วแบบ native ไม่ใช้ AI)"))
+            addView(tv("แยกตัวอักษรจากพิกเซลด้วย Sauvola/ระยะสี แล้วรวมเป็นบรรทัดและกล่องเหมือนแอป HTML " +
+                "จากนั้นอ่านด้วย ML Kit เฉพาะกรอบที่พบ และลบตัวอักษรเดิมด้วยการเกลี่ยสีจากสองข้าง", 12f, SUB)
+                .apply { setLineSpacing(0f, 1.15f) })
+            addView(chipRow("สีตัวอักษร", listOf("อัตโนมัติ", "ตัวเข้ม", "ตัวสว่าง", "ตามสี"), modes.indexOf(Prefs.polarity).coerceAtLeast(0)) {
+                Prefs.polarity = modes[it]
+            })
+            addView(tv("สีตัวอักษร (โหมดตามสี) — #RRGGBB", 14f, TXT), lp(10))
+            addView(colorBox, lp(6))
+            addView(seekRow("ความต่างสีที่ยอมรับ", 20, 255, Prefs.tol, { "$it" }) { Prefs.tol = it })
+            addView(seekRow("ความไวการแยกตัวอักษร", 5, 60, Prefs.sens, { "${it / 100.0}" }) { Prefs.sens = it })
+            addView(seekRow("ความสูงตัวอักษรต่ำสุด", 4, 30, Prefs.minH, { "$it px" }) { Prefs.minH = it })
+            addView(seekRow("ความสูงตัวอักษรสูงสุด", 6, 30, Prefs.maxHp, { "$it% ของกว้าง" }) { Prefs.maxHp = it })
+            addView(seekRow("จำนวนชิ้นต่ำสุดต่อบรรทัด", 1, 6, Prefs.minParts, { "$it" }) { Prefs.minParts = it })
+            addView(seekRow("คอนทราสต์ต่ำสุด", 0, 100, Prefs.minInk, { "$it" }) { Prefs.minInk = it })
+            divider()
+            addView(toggleRow("กรองสิ่งรบกวน", "ตัดบรรทัดปลอมที่ความสูงไม่สม่ำเสมอ (เส้นกรอบ/ลวดลาย)", Prefs.denoise) { Prefs.denoise = it })
+            divider()
+            addView(toggleRow("ตรวจสอบบรรทัด", "ตัดเส้นบาง รูปทรงผิด และคอนทราสต์ต่ำ", Prefs.validate) { Prefs.validate = it })
+            divider()
+            addView(toggleRow("ลบเส้นทับตัวอักษร", "เฉพาะโหมดตามสี: เกลี่ยสีกลบเส้นเข้มที่พาดตัวอักษร", Prefs.repair) { Prefs.repair = it })
+            divider()
+            addView(toggleRow("แก้ 1/l/I", "แก้ตัวอักษรที่ OCR อ่านสลับกันบ่อยในฟอนต์มังงะ", Prefs.fixIL) { Prefs.fixIL = it })
+            divider()
+            addView(toggleRow("ทิ้งข้อความขยะ", "ตัดผลอ่านที่ไม่ใช่ตัวหนังสือจริง", Prefs.dropGarbage) { Prefs.dropGarbage = it })
+        }
+
+        val eraseModes = listOf("text", "box")
+        val erase = card {
+            addView(section("ลบตัวอักษรเดิม & วางคำแปล"))
+            addView(chipRow("วิธีลบ", listOf("ลบเฉพาะตัวอักษร", "ลบทั้งกรอบ"), eraseModes.indexOf(Prefs.eraseMode).coerceAtLeast(0)) {
+                Prefs.eraseMode = eraseModes[it]
+            })
+            addView(seekRow("ขยายขอบที่ลบ", 0, 12, Prefs.eraseR, { "$it px" }) { Prefs.eraseR = it })
+            addView(chipRow("ลำดับการอ่าน", listOf("ทีละแถว", "ทีละคอลัมน์"), if (Prefs.order == "columns") 1 else 0) {
+                Prefs.order = if (it == 1) "columns" else "rows"
+            })
+            divider()
+            addView(toggleRow("ขวาไปซ้าย", "สำหรับหน้ามังงะที่อ่านจากขวา", Prefs.rtl) { Prefs.rtl = it })
         }
 
         val glossary = card {
             addView(section("ศัพท์เฉพาะ / ชื่อตัวละคร"))
             addView(gl)
-        }
-
-        val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        provChips = provNames.mapIndexed { i, n ->
-            TextView(this).apply {
-                text = n; textSize = 13f; setTextColor(Color.WHITE); gravity = Gravity.CENTER; isClickable = true
-                setPadding(dp(6), dp(10), dp(6), dp(10))
-                setOnClickListener { Prefs.llmProvider = i; refreshProv() }
-            }.also { chips.addView(it, LinearLayout.LayoutParams(0, -2, 1f).apply { if (i > 0) leftMargin = dp(6) }) }
-        }
-        val ai = card {
-            addView(section("แปลด้วย AI (ไม่บังคับ — แม่นและได้สำนวนมังงะที่สุด)"))
-            addView(tv("ใส่ API key ของคุณเอง เช่น Gemini ฟรีจาก aistudio.google.com/apikey ถ้าไม่ใส่ แอปใช้ Google / Bing / ออฟไลน์ตามปกติ AI จะแปลทั้งหน้าพร้อมบริบท แล้วแทนที่คำแปลเร็วเมื่อเสร็จ", 12f, SUB).apply { setLineSpacing(0f, 1.15f) })
-            addView(chips, lp(10))
-            addView(llmKeyBox, lp(10))
-            addView(llmModelBox, lp(8))
-            addView(llmBaseBox, lp(8))
-            addView(button("ทดสอบการเชื่อมต่อ", 0xFF374151.toInt()) { testLlm() }, lp(10))
-            addView(llmOut)
         }
 
         dictCard = card {
@@ -261,12 +291,11 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(20), dp(16), dp(28))
             addView(header)
-            addView(status, lp(20)); addView(display, lp(12)); addView(ai, lp(12)); addView(modelCard, lp(12)); addView(glossary, lp(12))
-            addView(dictCard, lp(12)); addView(tips, lp(12))
+            addView(status, lp(20)); addView(display, lp(12)); addView(scan, lp(12)); addView(erase, lp(12))
+            addView(glossary, lp(12)); addView(dictCard, lp(12)); addView(tips, lp(12))
         }
         scroll = ScrollView(this).apply { setBackgroundColor(BG); isFillViewport = true; addView(root) }
         setContentView(scroll)
-        refreshProv()
         if (b == null) handle(intent)
     }
 
@@ -295,88 +324,24 @@ class MainActivity : Activity() {
         val run = OverlayService.running
         tvRun.text = if (run) "● กำลังทำงาน" else "● หยุดอยู่"
         tvRun.setTextColor(if (run) ACCENT else SUB)
+        tvEngine.text = "คอร์ประมวลผล: " + (if (Native.ok) "Zig native (เร็วสุด)" else "Kotlin สำรอง")
+        tvEngine.setTextColor(if (Native.ok) ACCENT else AMBER)
         startBtn.text = if (run) "หยุดการทำงาน" else "เริ่มแปล"
         startBtn.background = ripple(if (run) RED else ACCENT_D, 14)
     }
 
+    private fun saveColor() {
+        val s = colorBox.text.toString().trim().removePrefix("#")
+        val v = s.toLongOrNull(16)
+        if (v != null && s.length <= 6) {
+            Prefs.textColor = (0xFF000000 or v).toInt()
+            colorBox.setText(String.format("#%06X", Prefs.textColor and 0xFFFFFF))
+        } else colorBox.setText(String.format("#%06X", Prefs.textColor and 0xFFFFFF))
+    }
+
     private fun save() {
         Prefs.glossary = gl.text.toString()
-        for (r in modelRows) when (r.spec.id) {
-            "rec" -> Prefs.modelUrl = r.urlBox.text.toString()
-            "det" -> Prefs.detUrl = r.urlBox.text.toString()
-            "inp" -> Prefs.inpUrl = r.urlBox.text.toString()
-        }
-        Prefs.llmKey = llmKeyBox.text.toString(); Prefs.llmModel = llmModelBox.text.toString(); Prefs.llmBase = llmBaseBox.text.toString()
-    }
-
-    private fun modelBlock(title: String, spec: ModelStore.Spec, url: String, hint: String, desc: String, on: Boolean, set: (Boolean) -> Unit): View {
-        val box = field(EditText(this).apply { this.hint = hint; setSingleLine(); setText(url) })
-        val out = tv("", 13f, TXT).apply { setPadding(0, dp(8), 0, 0) }
-        val row = ModelRow(spec, box, out); modelRows.add(row)
-        val idx = modelRows.size - 1
-        refreshModel(row)
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(tv(title, 14f, TXT, true))
-            addView(toggleRow("ใช้งาน", desc, on, set))
-            addView(box, lp(6))
-            val btns = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            btns.addView(button("โหลดจาก URL", 0xFF374151.toInt()) { downloadModel(row) }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
-            btns.addView(button("เลือกไฟล์", 0xFF374151.toInt()) { pickModel(idx) }, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(6) })
-            addView(btns, lp(8))
-            addView(out)
-        }
-    }
-
-    private fun refreshModel(r: ModelRow) {
-        val f = ModelStore.file(this, r.spec)
-        r.out.text = if (ModelStore.installed(this, r.spec)) "✓ ติดตั้งแล้ว (${"%.1f".format(f.length() / 1048576.0)} MB)" else "ยังไม่ได้ติดตั้ง"
-    }
-
-    private fun pickModel(idx: Int) {
-        save()
-        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
-        try { startActivityForResult(i, reqImport + idx) } catch (e: Exception) { Toast.makeText(this, "เปิดตัวเลือกไฟล์ไม่ได้", Toast.LENGTH_SHORT).show() }
-    }
-
-    /** ตรวจว่าไฟล์โหลดเข้า ONNX Runtime ได้จริง แล้วรายงานผลบนการ์ด */
-    private fun finishModel(r: ModelRow, err: String?) {
-        val app = applicationContext
-        Thread {
-            val ok = err == null && ModelStore.load(app, r.spec)
-            runOnUiThread {
-                if (isDestroyed) return@runOnUiThread
-                if (ok) { refreshModel(r); r.out.text = r.out.text.toString() + " — พร้อมใช้ (หยุดแล้วเริ่มบริการใหม่เพื่อใช้ในหน้าที่กำลังแปล)" }
-                else r.out.text = "ผิดพลาด: ${err ?: ModelStore.lastErr(r.spec)}"
-            }
-        }.start()
-    }
-
-    private fun downloadModel(r: ModelRow) {
-        save(); r.out.text = "กำลังโหลด 0%"
-        val app = applicationContext
-        val url = when (r.spec.id) { "rec" -> Prefs.modelUrl; "det" -> Prefs.detUrl; else -> Prefs.inpUrl }
-        Thread {
-            val err = ModelStore.download(app, r.spec, url) { p -> runOnUiThread { if (!isDestroyed) r.out.text = "กำลังโหลด $p%" } }
-            runOnUiThread { if (!isDestroyed) finishModel(r, err) }
-        }.start()
-    }
-
-    private fun refreshProv() {
-        val p = Prefs.llmProvider
-        provChips.forEachIndexed { i, t -> t.background = shape(if (i == p) ACCENT_D else 0xFF10131A.toInt(), 10, LINE) }
-        llmKeyBox.visibility = if (p == 0) View.GONE else View.VISIBLE
-        llmModelBox.visibility = if (p == 0) View.GONE else View.VISIBLE
-        llmBaseBox.visibility = if (p == 2) View.VISIBLE else View.GONE
-        llmModelBox.hint = "ชื่อโมเดล (เว้นว่าง = ${Llm.defaultModel(p)})"
-    }
-
-    private fun testLlm() {
-        save(); llmOut.text = "กำลังทดสอบ..."
-        Thread {
-            val r = try { Llm.test() } catch (e: Exception) { "ไม่สำเร็จ: ${e.javaClass.simpleName}" }
-            runOnUiThread { if (!isDestroyed) llmOut.text = r }
-        }.start()
+        saveColor()
     }
 
     override fun onPause() { save(); super.onPause() }
@@ -394,7 +359,7 @@ class MainActivity : Activity() {
                     Dict.lookup(q)?.split(';')?.filter { it.isNotBlank() }?.joinToString("\n• ", "• ") ?: "ไม่พบคำนี้"
                 } else {
                     Translator.init(app)
-                    // Google -> ML Kit ออฟไลน์ -> พจนานุกรม (ตามลำดับเดียวกับโอเวอร์เลย์)
+                    // Google -> Bing/Edge -> พจนานุกรม (ตามลำดับเดียวกับโอเวอร์เลย์)
                     runBlocking { Translator.translate(listOf(q), strict = false) }.firstOrNull() ?: "แปลไม่ได้"
                 }
             } catch (e: Exception) { "เกิดข้อผิดพลาด: ${e.javaClass.simpleName}" }
@@ -445,18 +410,6 @@ class MainActivity : Activity() {
     @Deprecated("ok")
     override fun onActivityResult(r: Int, c: Int, d: Intent?) {
         super.onActivityResult(r, c, d)
-        if (r >= reqImport && r < reqImport + modelRows.size) {
-            val row = modelRows[r - reqImport]; val uri = d?.data
-            if (c == RESULT_OK && uri != null) {
-                row.out.text = "กำลังนำเข้า..."
-                val app = applicationContext
-                Thread {
-                    val err = ModelStore.importFrom(app, row.spec, uri)
-                    runOnUiThread { if (!isDestroyed) finishModel(row, err) }
-                }.start()
-            }
-            return
-        }
         if (r != reqCap) return
         if (c == RESULT_OK && d != null) {
             startForegroundService(Intent(this, OverlayService::class.java).putExtra("code", c).putExtra("data", d))

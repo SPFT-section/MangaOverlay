@@ -53,7 +53,7 @@ class OverlayService : Service() {
     private var px = 0f; private var py = 0f          // ชดเชยความหน่วงของการจับภาพ (คาดการณ์ตามความเร็ว) ใช้เฉพาะตอนแสดงผล
     private var epoch = 0
     private val keeper = PoseKeeper()
-    private var statTotal = 0; private var statDone = 0; private var statAi = false
+    private var statTotal = 0; private var statDone = 0
     private var active = false; private var busy = false; private var lost = false
     // ประวัติท่า (เวลา, tx, ty) ไว้ถดถอยเส้นตรงเพื่อคาดการณ์ท่า ณ เวลาที่กรอบจะขึ้นจอจริง
     private val hT = LongArray(8); private val hX = FloatArray(8); private val hY = FloatArray(8)
@@ -510,7 +510,7 @@ class OverlayService : Service() {
             pendB = if (y1 >= H) (if (found.cutB >= 0) y0 + found.cutB else -1) else (if (pb in 0 until H) pb else -1)
             pendT = if (y0 <= 0) found.cutT else (if (pt in 1..H) pt else -1)
             keeper.subAcc(moved)
-            addItems(Found(found.items.filter { it.r.top >= H * 0.04f }, found.tr, found.better), ps.s, ps.tx, ps.ty, false)
+            addItems(Found(found.items.filter { it.r.top >= H * 0.04f }, found.tr, found.cutB, found.cutT), ps.s, ps.tx, ps.ty, false)
             prune()
         } finally { busy = false; ui(false) }
     }
@@ -518,12 +518,12 @@ class OverlayService : Service() {
     /** items อยู่ในพิกัดหน้าจอ ณ เวลา snapshot (s0,x0,y0) -> แปลงเป็น local; วางกรอบทันที แล้วเติมข้อความไทยเมื่อแปลเสร็จ */
     private suspend fun addItems(f: Found, s0: Float, x0: Float, y0: Float, whole: Boolean, replace: List<View>? = null) {
         val items = f.items
-        if (whole) { statTotal = 0; statDone = 0; statAi = false }
+        if (whole) { statTotal = 0; statDone = 0 }
         if (!active || items.isEmpty()) { replace?.forEach { container.removeView(it) }; return }
         val views = ArrayList<Pair<TextView, Item>>()
         for (item in items) {
             val r = item.r
-            val pd = if (item.bubble) 0 else 6
+            val pd = item.pad
             val l = (r.left - pd - x0) / s0; val t = (r.top - pd - y0) / s0
             val w = (r.width() + 2 * pd) / s0; val h = (r.height() + 2 * pd) / s0
             val nr = RectF(l, t, l + w, t + h)
@@ -542,7 +542,7 @@ class OverlayService : Service() {
                 }
             }
             if (skip) continue
-            val tv = makeTv(item.bg, item.patch)
+            val tv = makeTv(item.bg, item.ink, item.patch)
             tv.visibility = View.INVISIBLE   // ยังไม่มีคำแปล: ไม่ให้กล่องเปล่าบังต้นฉบับ
             container.addView(tv, FrameLayout.LayoutParams(w.toInt(), h.toInt()).apply { leftMargin = l.toInt(); topMargin = t.toInt() })
             views.add(Pair(tv, item))
@@ -573,13 +573,6 @@ class OverlayService : Service() {
                 val got = coroutineScope { fill.map { (tv, t) -> async { place(tv, t) } }.awaitAll() }
                 statDone += got.count { it }
             }
-            val bm = f.better?.let { try { it.await() } catch (e: CancellationException) { throw e } catch (e: Exception) { null } }
-            if (bm != null && bm.isNotEmpty()) {
-                statAi = true
-                val upd = views.mapNotNull { (tv, item) -> bm[item.text]?.let { Pair(tv, it) } }
-                val got = coroutineScope { upd.map { (tv, t) -> async { place(tv, t) } }.awaitAll() }
-                statDone += got.count { it }
-            }
             // ยังไม่มีคำแปลจริง ๆ -> เอากรอบออกให้เห็นต้นฉบับ
             for ((tv, _) in views) if (tv.parent === container && tv.visibility != View.VISIBLE) container.removeView(tv)
             updateMask()
@@ -588,7 +581,7 @@ class OverlayService : Service() {
 
     private fun report() {
         val pct = if (statTotal == 0) 0 else statDone * 100 / statTotal
-        toast("แปลแล้ว $statDone/$statTotal กรอบ ($pct%) • ตัวแปล: ${if (statAi) "AI + " else ""}${Translator.engine().ifEmpty { "-" }}")
+        toast("แปลแล้ว $statDone/$statTotal กรอบ ($pct%) • ตัวแปล: ${Translator.engine().ifEmpty { "-" }}")
     }
 
     /** ขนาดตัวอักษร (px) ใหญ่ที่สุดที่ข้อความพอดีกรอบ w×h — ทำบน thread พื้นหลัง ไม่แตะ View */
@@ -620,7 +613,7 @@ class OverlayService : Service() {
         val lp = tv.layoutParams; val w = lp.width; val h = lp.height; val bold = Prefs.bold
         val dm = resources.displayMetrics
         val lo = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 7f, dm)
-        val hi = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, Prefs.maxSp.toFloat(), dm)
+        val hi = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, Prefs.maxSp * Prefs.fontScale / 100f, dm)
         val px = withContext(Dispatchers.Default) { fitPx(text, w, h, bold, lo, hi) }
         if (tv.parent !== container) return false
         tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, px)
@@ -631,11 +624,18 @@ class OverlayService : Service() {
         return true
     }
 
-    /** patch = ภาพพื้นหลังกรอบที่ MI-GAN ลบตัวอักษรเดิมแล้ว (ถ้ามี) ไม่งั้นใช้สีพื้นทึบ */
-    private fun makeTv(bg: Int, patch: Bitmap? = null) = TextView(this).apply {
+    private fun luma(c: Int) = 0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c)
+
+    /**
+     * patch = ภาพพื้นหลังกรอบที่ลบตัวอักษรเดิมแล้ว (Context Sequencer เติมสีจากสองข้างให้)
+     * ใช้สีตัวอักษรเดิมของต้นฉบับ + ขอบสีตรงข้าม เพื่อให้หน้าตาเหมือนหนังสือต้นฉบับและอ่านง่ายบนพื้นลายการ์ตูน
+     */
+    private fun makeTv(bg: Int, ink: Int = 0, patch: Bitmap? = null) = TextView(this).apply {
         gravity = Gravity.CENTER; setPadding(4, 2, 4, 2)
-        val lum = 0.299 * Color.red(bg) + 0.587 * Color.green(bg) + 0.114 * Color.blue(bg)
-        setTextColor(if (lum > 140) Color.BLACK else Color.WHITE)
+        val il = luma(ink); val bl = luma(bg)
+        val tc = if (abs(il - bl) < 45) (if (bl > 140) Color.BLACK else Color.WHITE) else ink
+        setTextColor(tc)
+        if (Prefs.outline) setShadowLayer(3.5f, 0f, 0f, if (luma(tc) < 128) Color.WHITE else Color.BLACK)
         background = if (patch != null) android.graphics.drawable.BitmapDrawable(resources, patch)
                      else GradientDrawable().apply { setColor(Color.rgb(Color.red(bg), Color.green(bg), Color.blue(bg))); cornerRadius = 10f }
         breakStrategy = Layout.BREAK_STRATEGY_BALANCED       // ตัดบรรทัดให้สมดุลเหมือนในกรอบคำพูด

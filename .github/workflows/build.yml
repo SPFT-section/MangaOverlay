@@ -17,6 +17,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
+      - name: Install Zig
+        shell: bash
+        run: |
+          curl -sL -o /tmp/zig.tar.xz https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz
+          tar -xJf /tmp/zig.tar.xz -C /tmp
+          /tmp/zig-x86_64-linux-0.15.2/zig version
+      - name: Build native core (Zig -> libzcore.so)
+        shell: bash
+        run: |
+          ZIG=/tmp/zig-x86_64-linux-0.15.2/zig bash tools/build-zig.sh arm64-v8a
+          ls -la app/src/main/jniLibs/arm64-v8a/
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: 8.10.2 }
       - name: Build debug APK

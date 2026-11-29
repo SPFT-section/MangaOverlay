@@ -32,7 +32,7 @@ object Prefs {
         get() = sp.getInt("opacity", 100).coerceIn(40, 100)
         set(v) { sp.edit().putInt("opacity", v.coerceIn(40, 100)).apply() }
 
-    /** ชดเชยความหน่วงของกรอบตอนเลื่อน 0-120 ms (มากไป = กรอบวิ่งนำหน้า น้อยไป = กรอบตามหลัง) */
+    /** ชดเชยความหน่วงของกรอบตอนเลื่อน 0-120 ms */
     var lead: Int
         get() = if (::sp.isInitialized) sp.getInt("lead", 50).coerceIn(0, 120) else 50
         set(v) { sp.edit().putInt("lead", v.coerceIn(0, 120)).apply() }
@@ -42,57 +42,110 @@ object Prefs {
         get() = sp.getInt("maxsp", 28).coerceIn(16, 40)
         set(v) { sp.edit().putInt("maxsp", v.coerceIn(16, 40)).apply() }
 
-    /** ใช้โมเดล OCR (PP-OCR จาก Hugging Face) ช่วยอ่านกรอบที่ ML Kit ไม่มั่นใจ */
-    var useModel: Boolean
-        get() = sp.getBoolean("usemodel", true)
-        set(v) { sp.edit().putBoolean("usemodel", v).apply() }
-
-    /** URL ไฟล์ .onnx ของโมเดลอ่านตัวอักษร (ว่าง = ค่าเริ่มต้นใน PpRec) */
-    var modelUrl: String
-        get() = sp.getString("modelurl", "") ?: ""
-        set(v) { sp.edit().putString("modelurl", v.trim()).apply() }
-
-    /** ใช้ YOLOv8n-bubble หากรอบคำพูด (ช่วยรวมข้อความกรอบเดียวกัน + ขอบเขตกล่องคำแปล) */
-    var useDet: Boolean
-        get() = sp.getBoolean("usedet", true)
-        set(v) { sp.edit().putBoolean("usedet", v).apply() }
-
-    var detUrl: String
-        get() = sp.getString("deturl", "") ?: ""
-        set(v) { sp.edit().putString("deturl", v.trim()).apply() }
-
-    /** ใช้ MI-GAN ลบข้อความเดิมแล้วเติมพื้นหลัง แทนการวางสีพื้นทึบทับ */
-    var useInpaint: Boolean
-        get() = sp.getBoolean("useinp", true)
-        set(v) { sp.edit().putBoolean("useinp", v).apply() }
-
-    var inpUrl: String
-        get() = sp.getString("inpurl", "") ?: ""
-        set(v) { sp.edit().putString("inpurl", v.trim()).apply() }
-
     var glossary: String
         get() = if (::sp.isInitialized) sp.getString("glossary", "") ?: "" else ""
         set(v) { sp.edit().putString("glossary", v).apply() }
 
-    /** ปรับสำนวนคำแปลให้เป็นภาษาพูดแบบมังงะ (วลีสำเร็จรูป + ตัดคำสุภาพ/ทางการที่เครื่องแปลใส่เกิน) */
+    /** ปรับสำนวนคำแปลให้เป็นภาษาพูดแบบมังงะ */
     var mangaStyle: Boolean
         get() = sp.getBoolean("mstyle", true)
         set(v) { sp.edit().putBoolean("mstyle", v).apply() }
 
-    /** ตัวแปลด้วย AI (ไม่บังคับ): 0=ปิด 1=Gemini 2=OpenAI-compatible (Groq/OpenRouter/Ollama ฯลฯ) 3=Claude */
-    var llmProvider: Int
-        get() = sp.getInt("llm_p", 0).coerceIn(0, 3)
-        set(v) { sp.edit().putInt("llm_p", v.coerceIn(0, 3)).apply() }
+    // ---------------------------------------------------------------- ตัวแยกตัวอักษร (Context Sequencer)
 
-    var llmKey: String
-        get() = sp.getString("llm_k", "") ?: ""
-        set(v) { sp.edit().putString("llm_k", v.trim()).apply() }
+    /** auto = ตัวเข้ม+ตัวสว่างในรอบเดียว, dark = ตัวเข้มบนพื้นสว่าง, light = ตัวสว่างบนพื้นเข้ม, color = ตามสีที่เลือก */
+    var polarity: String
+        get() = sp.getString("polarity", "auto") ?: "auto"
+        set(v) { sp.edit().putString("polarity", v).apply() }
 
-    var llmModel: String
-        get() = sp.getString("llm_m", "") ?: ""
-        set(v) { sp.edit().putString("llm_m", v.trim()).apply() }
+    /** ความไว Sauvola (k x 100) 10-40 */
+    var sens: Int
+        get() = sp.getInt("sens", 20).coerceIn(5, 60)
+        set(v) { sp.edit().putInt("sens", v.coerceIn(5, 60)).apply() }
 
-    var llmBase: String
-        get() = sp.getString("llm_b", "") ?: ""
-        set(v) { sp.edit().putString("llm_b", v.trim()).apply() }
+    /** ความสูงตัวอักษรต่ำสุด (px) */
+    var minH: Int
+        get() = sp.getInt("minh", 8).coerceIn(4, 40)
+        set(v) { sp.edit().putInt("minh", v.coerceIn(4, 40)).apply() }
+
+    /** ความสูงตัวอักษรสูงสุด (% ของความกว้างภาพ) */
+    var maxHp: Int
+        get() = sp.getInt("maxhp", 12).coerceIn(5, 40)
+        set(v) { sp.edit().putInt("maxhp", v.coerceIn(5, 40)).apply() }
+
+    var minParts: Int
+        get() = sp.getInt("minparts", 2).coerceIn(1, 10)
+        set(v) { sp.edit().putInt("minparts", v.coerceIn(1, 10)).apply() }
+
+    /** คอนทราสต์ต่ำสุดของตัวอักษรกับพื้น */
+    var minInk: Int
+        get() = sp.getInt("minink", 40).coerceIn(0, 120)
+        set(v) { sp.edit().putInt("minink", v.coerceIn(0, 120)).apply() }
+
+    var denoise: Boolean
+        get() = sp.getBoolean("denoise", true)
+        set(v) { sp.edit().putBoolean("denoise", v).apply() }
+
+    var validate: Boolean
+        get() = sp.getBoolean("validate", true)
+        set(v) { sp.edit().putBoolean("validate", v).apply() }
+
+    /** ลบเส้นเข้มที่ทับตัวอักษร (เฉพาะโหมด color) */
+    var repair: Boolean
+        get() = sp.getBoolean("repair", false)
+        set(v) { sp.edit().putBoolean("repair", v).apply() }
+
+    /** สีตัวอักษรสำหรับโหมด color */
+    var textColor: Int
+        get() = sp.getInt("textcolor", 0xFFFFFF)
+        set(v) { sp.edit().putInt("textcolor", v).apply() }
+
+    /** ความต่างสีที่ยอมรับ (0-255) */
+    var tol: Int
+        get() = sp.getInt("tol", 110).coerceIn(20, 255)
+        set(v) { sp.edit().putInt("tol", v.coerceIn(20, 255)).apply() }
+
+    var fixIL: Boolean
+        get() = sp.getBoolean("fixil", true)
+        set(v) { sp.edit().putBoolean("fixil", v).apply() }
+
+    var dropGarbage: Boolean
+        get() = sp.getBoolean("dropgarbage", true)
+        set(v) { sp.edit().putBoolean("dropgarbage", v).apply() }
+
+    // ---------------------------------------------------------------- การลบตัวอักษรเดิม / วางคำแปล
+
+    /** text = ลบเฉพาะพิกเซลตัวอักษร, box = ลบทั้งกรอบ */
+    var eraseMode: String
+        get() = sp.getString("erasemode", "text") ?: "text"
+        set(v) { sp.edit().putString("erasemode", v).apply() }
+
+    /** ขยายหน้ากากลบอีกกี่พิกเซล (กลบขอบเบลอ) */
+    var eraseR: Int
+        get() = sp.getInt("eraser", 3).coerceIn(0, 12)
+        set(v) { sp.edit().putInt("eraser", v.coerceIn(0, 12)).apply() }
+
+    /** ระยะขอบกรอบคำแปล (% ของกล่อง) */
+    var boxPad: Int
+        get() = sp.getInt("boxpad", 12).coerceIn(0, 40)
+        set(v) { sp.edit().putInt("boxpad", v.coerceIn(0, 40)).apply() }
+
+    /** ขนาดตัวอักษรคำแปล (%) */
+    var fontScale: Int
+        get() = sp.getInt("fontscale", 100).coerceIn(60, 160)
+        set(v) { sp.edit().putInt("fontscale", v.coerceIn(60, 160)).apply() }
+
+    /** ขอบตัวอักษรสีตรงข้าม ช่วยให้อ่านง่ายบนพื้นลายการ์ตูน */
+    var outline: Boolean
+        get() = sp.getBoolean("outline", true)
+        set(v) { sp.edit().putBoolean("outline", v).apply() }
+
+    /** rows = ทีละแถว, columns = ทีละคอลัมน์ */
+    var order: String
+        get() = sp.getString("order", "rows") ?: "rows"
+        set(v) { sp.edit().putString("order", v).apply() }
+
+    var rtl: Boolean
+        get() = sp.getBoolean("rtl", false)
+        set(v) { sp.edit().putBoolean("rtl", v).apply() }
 }
