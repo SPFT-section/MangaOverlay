@@ -52,6 +52,11 @@ object Prefs {
         get() = sp.getString("modelurl", "") ?: ""
         set(v) { sp.edit().putString("modelurl", v.trim()).apply() }
 
+    /** ใช้ตัวสแกนของเรา (Zig, libseq) หาบรรทัดข้อความแทน ML Kit (ต้องมีโมเดล PP-OCR ; ใช้ไม่ได้จะถอยไปใช้ ML Kit เอง) */
+    var useSeq: Boolean
+        get() = sp.getBoolean("useseq", true)
+        set(v) { sp.edit().putBoolean("useseq", v).apply() }
+
     /** ใช้ YOLOv8n-bubble หากรอบคำพูด (ช่วยรวมข้อความกรอบเดียวกัน + ขอบเขตกล่องคำแปล) */
     var useDet: Boolean
         get() = sp.getBoolean("usedet", true)

@@ -19,6 +19,15 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: 8.10.2 }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Build native scanner (Zig -> libseq.so)
+        continue-on-error: true   # พังก็ยังได้ APK เหมือนเดิม (แอปถอยไปใช้ ML Kit)
+        run: |
+          pip install ziglang==0.17.1
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          python3 -m ziglang build-lib native/seq.zig -dynamic -target aarch64-linux-android -O ReleaseFast -fstrip -z max-page-size=16384 -femit-bin=app/src/main/jniLibs/arm64-v8a/libseq.so
+          ls -la app/src/main/jniLibs/arm64-v8a
       - name: Build debug APK
         shell: bash
         run: |

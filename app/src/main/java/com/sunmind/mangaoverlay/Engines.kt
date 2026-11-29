@@ -63,17 +63,30 @@ object Ocr {
         val none = Found(emptyList(), CompletableDeferred<Map<String, String?>>(emptyMap()))
         // แบ่งหน้าที่: ML Kit หาบรรทัดข้อความ  ||  YOLOv8n-bubble หากรอบคำพูด  (เริ่มพร้อมกัน)
         val detJob = scope.async(Dispatchers.Default) { if (Prefs.useDet && BubbleDet.ready()) BubbleDet.detect(bmp) else emptyList() }
-        val t = try { rec.process(InputImage.fromBitmap(bmp, 0)).await() }
+        // ตัวสแกนของเรา (Zig, libseq) หาบรรทัดข้อความ + PP-OCR อ่าน ; ใช้ไม่ได้/ไม่เจออะไร = ถอยไปใช้ ML Kit แบบเดิม
+        val cut = intArrayOf(Int.MAX_VALUE, -1)
+        var seq: List<Blk>? = null
+        var img0: Img? = null
+        if (Prefs.useSeq && Prefs.useModel && Seq.ready() && PpRec.ready()) {
+            try {
+                val bw = bmp.width; val bh = bmp.height
+                val px0 = IntArray(bw * bh); bmp.getPixels(px0, 0, bw, 0, 0, bw, bh)
+                val im = Img(px0, bw, bh)
+                img0 = im
+                seq = withContext(Dispatchers.Default) { seqBlocks(im, bmp, minTop, cut) }
+            } catch (e: CancellationException) { throw e } catch (e: Throwable) { seq = null }
+            if (seq == null) { cut[0] = Int.MAX_VALUE; cut[1] = -1 }
+        }
+        val seqRes = seq
+        val t = if (seqRes != null) null else try { rec.process(InputImage.fromBitmap(bmp, 0)).await() }
                 catch (e: CancellationException) { throw e }   // ห้ามกลืน cancellation
                 catch (e: Exception) { detJob.cancelAndJoin(); return none }
         return withContext(Dispatchers.Default) {
             try {
                 val w = bmp.width; val h = bmp.height
-                val px = IntArray(w * h); bmp.getPixels(px, 0, w, 0, 0, w, h)
-                val img = Img(px, w, h)
-                val cut = intArrayOf(Int.MAX_VALUE, -1)
+                val img = img0 ?: run { val px = IntArray(w * h); bmp.getPixels(px, 0, w, 0, 0, w, h); Img(px, w, h) }
                 val bubbles = detJob.await().map { it.r }
-                val bl = refine(bmp, blocks(img, t, minTop, cut, bubbles).take(40))
+                val bl = refine(bmp, (if (seqRes != null) finish(img, seqRes, bubbles) else blocks(img, t!!, minTop, cut, bubbles)).take(40), seqRes != null)
                 val texts = bl.map { normalize(it.text) }
                 // เริ่มแปลทันที ขนานไปกับการหากรอบคำพูด: เครื่องแปลเร็ว (ได้ก่อน) + AI (ถ้าตั้งไว้ ได้ทีหลังแต่ดีกว่า)
                 val d = texts.distinct()
@@ -109,11 +122,51 @@ object Ocr {
             raw.add(Blk(Rect(bb), s, if (hs.isEmpty()) bb.height() else hs[hs.size / 2], if (b.lines.isEmpty()) 1f else b.lines.map { it.confidence }.average().toFloat(),
                 b.lines.mapNotNull { it.boundingBox }.map { Rect(it) }))
         }
+        return finish(img, raw, bubbles)
+    }
+
+    private fun finish(img: Img, raw: List<Blk>, bubbles: List<Rect>): List<Blk> {
         val merged = if (Prefs.merge) merge(img, raw, bubbles) else raw
         return merged.sortedWith(compareBy({ it.r.top }, { it.r.left })).filter { b ->
             val core = b.text.filter { it.isLetter() }   // "I?" "A!" "I..." ต้องไม่ถูกทิ้ง (เดิมเทียบทั้งข้อความกับ "I"/"A" เป๊ะ ๆ)
             !(core.length < 2 && core != "I" && core != "A") && !noLetterRe.matches(b.text)
         }
+    }
+
+    /** ตัวสแกนของเรา (Zig) หากล่องข้อความ แล้วให้ PP-OCR อ่านทีละบรรทัด ; null = ใช้ไม่ได้หรือไม่เจอข้อความ (ให้ถอยไปใช้ ML Kit) */
+    private suspend fun seqBlocks(img: Img, bmp: Bitmap, minTop: Int, cut: IntArray): List<Blk>? = coroutineScope {
+        val found = try { Seq.scan(img.px, img.w, img.h) } catch (e: Throwable) { null }
+        if (found == null) return@coroutineScope null
+        val kept = ArrayList<SeqBlock>()
+        for (b in found) {
+            val bb = b.r
+            if (bb.top < minTop) continue
+            // ข้อความที่ถูกขอบภาพตัด = รอให้เลื่อนเข้ามาเต็มกรอบก่อน (ตรรกะเดียวกับเส้นทาง ML Kit)
+            val cb = bb.bottom >= img.h - 2; val ct = bb.top <= 1
+            if (cb || ct || bb.left <= 1 || bb.right >= img.w - 1) {
+                if (bb.left > 1 && bb.right < img.w - 1) {
+                    if (cb) cut[0] = min(cut[0], bb.top)
+                    if (ct) cut[1] = max(cut[1], bb.bottom)
+                }
+                continue
+            }
+            kept.add(b)
+        }
+        val read = kept.take(60).map { b -> async(Dispatchers.Default) { readSeq(bmp, b) } }.awaitAll().filterNotNull()
+        if (read.isEmpty()) null else read
+    }
+
+    private fun readSeq(bmp: Bitmap, b: SeqBlock): Blk? {
+        val rs = ArrayList<Pair<Rect, Pair<String, Float>>>()
+        for (l in b.lines.sortedBy { it.top }) {
+            val r = PpRec.recognize(bmp, l) ?: continue
+            if (r.second < 0.5f) continue   // ความมั่นใจต่ำ = ไม่ใช่ตัวหนังสือ (ลายเส้น/พื้นผิว)
+            rs.add(l to r)
+        }
+        if (rs.isEmpty()) return null
+        val s = clean(rs.joinToString(" ") { it.second.first })
+        if (s.isBlank() || junkRe.containsMatchIn(s)) return null
+        return Blk(Rect(b.r), s, b.lh, rs.map { it.second.second }.average().toFloat(), rs.map { it.first })
     }
 
     /** สัดส่วนคำที่เป็นคำอังกฤษจริง (พจนานุกรม/stopword) ใช้ตรวจว่า OCR อ่านเป็นขยะไหม */
@@ -145,10 +198,10 @@ object Ocr {
      * OCR ซ้ำด้วยภาพที่เราแยกตัวอักษรออกจากพื้นเอง (Bin.variants) หลายแบบ แล้วโหวต:
      * คะแนน = สัดส่วนคำจริง + มั่นใจของ OCR + ความสอดคล้องกับผลแบบอื่น ; จากนั้นแก้คำเพี้ยนด้วย Spell
      */
-    private suspend fun refine(bmp: Bitmap, bl: List<Blk>): List<Blk> {
+    private suspend fun refine(bmp: Bitmap, bl: List<Blk>, fromSeq: Boolean = false): List<Blk> {
         // PP-OCR อ่านทุกบล็อกพร้อมกัน (เบา) : ML Kit = ตัวหาบรรทัด, PP-OCR = ตัวอ่าน แล้วโหวตกัน ;
         // ส่วนอ่านซ้ำด้วย ML Kit หลายแบบ (หนัก) ยังจำกัด 5 บล็อก/หน้า และทำเฉพาะเมื่อ PP-OCR ก็ยังไม่มั่นใจ
-        val pp: List<Cand?> = if (Prefs.useModel && PpRec.ready())
+        val pp: List<Cand?> = if (!fromSeq && Prefs.useModel && PpRec.ready())
             coroutineScope { bl.map { b -> async(Dispatchers.Default) { ppRead(bmp, b) } }.awaitAll() } else bl.map { null }
         var budget = 5
         val out = ArrayList<Blk>(bl.size)
