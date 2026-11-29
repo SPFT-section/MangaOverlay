@@ -59,6 +59,14 @@ class OverlayService : Service() {
     private val hT = LongArray(8); private val hX = FloatArray(8); private val hY = FloatArray(8)
     private var hN = 0; private var offMin = Long.MAX_VALUE; private var lastS = 1f
     private var frameQueued = false
+    @Volatile private var pendingDisp: Disp? = null
+    @Volatile private var dispQueued = false
+    private val dispRun = Runnable {
+        dispQueued = false
+        val d = pendingDisp ?: return@Runnable
+        pendingDisp = null
+        applyStep(d)
+    }
     private var pathSinceLock = 0f; private var lastTx = 0f; private var lastTy = 0f
     private val frameCb = Choreographer.FrameCallback { t -> frameQueued = false; drawFrame(t) }
     private var settleJob: Job? = null
@@ -112,7 +120,12 @@ class OverlayService : Service() {
             mp.registerCallback(cb, main)
             capture = Capture(mp, W, H, dm.densityDpi, keeper).also { c ->
                 // รันบน thread ของ Capture: ตามการเลื่อน -> สะสมท่า (ครบทุกเฟรม) -> ส่งให้ UI วาด
-                c.onGray = { g, ts -> tracker.step(g, mask)?.let { s -> val d = keeper.update(s, ts); main.post { applyStep(d) } } }
+                c.onGray = { g, ts -> tracker.step(g, mask)?.let { s ->
+                    // ท่าถูกสะสมครบทุกเฟรมใน keeper แล้ว ส่วน UI ใช้ "ท่าล่าสุด" เท่านั้น
+                    // ถ้า main thread ยังวาดไม่ทัน เฟรมกลางจะถูกทิ้ง ไม่ต่อคิว (เดิมคิวบวม -> กรอบตามหลัง กระตุก)
+                    pendingDisp = keeper.update(s, ts)
+                    if (!dispQueued) { dispQueued = true; main.post(dispRun) }
+                } }
             }
             buildLayer(); buildButton()
             running = true; notifyTile()
@@ -339,9 +352,15 @@ class OverlayService : Service() {
     }
 
     // ---------- tracking ----------
-    private fun applyTransform() {
-        container.scaleX = sc; container.scaleY = sc; container.translationX = tx + px; container.translationY = ty + py
-        updateMask()
+    /**
+     * ปรับท่าเรขาคณิตของทั้งเลเยอร์ (ขยับครั้งเดียวด้วย translation/scale ไม่ต้อง layout ลูกใหม่)
+     * refreshMask=false ตอนวาดทุก vsync: หน้ากากอัปเดตเฉพาะตอนได้เฟรมใหม่ (applyStep) ก็แม่นพอ
+     * ลดงานบน main thread ลงครึ่งหนึ่งบนจอ 120Hz
+     */
+    private fun applyTransform(refreshMask: Boolean = true) {
+        container.scaleX = sc; container.scaleY = sc
+        container.translationX = tx + px; container.translationY = ty + py
+        if (refreshMask) updateMask()
     }
 
     private fun histClear() { hN = 0; offMin = Long.MAX_VALUE; lastS = 1f; lastTx = 0f; lastTy = 0f }
@@ -384,7 +403,7 @@ class OverlayService : Service() {
         if (!::container.isInitialized || !active) return
         val target = frameNs + Prefs.lead * 1_000_000L
         predict(target, frameNs)
-        applyTransform()
+        applyTransform(false)
         // ยังมีเฟรมใหม่เข้ามาไม่นาน = วาดต่อทุก vsync (ท่าลื่นตามจอ ไม่กระตุกตามจังหวะเฟรมที่จับภาพ)
         if (hN > 0 && frameNs - hT[hN - 1] < 160_000_000L) queueFrame()
     }
@@ -412,27 +431,51 @@ class OverlayService : Service() {
             return
         }
         // ตามไม่ได้ชั่วคราวไม่ซ่อนกรอบ (เดิมซ่อนทันทีแล้วสแกนใหม่ทั้งหน้า = กระพริบ) จะซ่อนก็ต่อเมื่อหลงตำแหน่งจริง
-        if (d.lost) { lost = true; container.visibility = View.INVISIBLE }
-        else if (container.visibility != View.VISIBLE && !lost) container.visibility = View.VISIBLE
+        // หลงตำแหน่ง: ไม่ซ่อนทั้งหน้าจอ (เดิมกระพริบ) ปล่อยกรอบเดิมค้างไว้จน full() สแกนใหม่เสร็จ
+        // full() ซ่อนเฉพาะตอนจับเฟรมสะอาดไม่กี่มิลลิวินาที แล้วสลับกรอบใหม่ในเฟรมเดียว
+        if (d.lost) lost = true
+        else if (container.visibility != View.VISIBLE) container.visibility = View.VISIBLE
         if (d.still) { px = 0f; py = 0f; hN = 0; applyTransform() } else { predict(System.nanoTime() + Prefs.lead * 1_000_000L, System.nanoTime()); applyTransform(); queueFrame() }
         if (!lost && !busy && abs(p.acc) > H * 0.25f && abs(sc - 1f) <= 0.03f) scope.launch { strip() }
         settleJob?.cancel()
         settleJob = scope.launch { delay(150); scope.launch { onSettle() } }
     }
 
-    private fun updateMask() {
-        val l = ArrayList<Rect>()
-        for (i in 0 until container.childCount) {
-            val p = container.getChildAt(i).layoutParams as FrameLayout.LayoutParams
-            // กรอบในเฟรมที่จับภาพอยู่ล้าหลังตำแหน่งปัจจุบันราว px/py: ขยายหน้ากากครอบช่วงนั้นด้วย (ไม่ให้ขอบกรอบถูกนับเป็นจุดติดตาม)
-            val ex = 8 + abs(px).toInt(); val ey = 8 + abs(py).toInt()
-            l.add(Rect((p.leftMargin * sc + tx + px).toInt() - ex, (p.topMargin * sc + ty + py).toInt() - ey,
-                ((p.leftMargin + p.width) * sc + tx + px).toInt() + ex, ((p.topMargin + p.height) * sc + ty + py).toInt() + ey))
+    // หน้ากากกันไม่ให้กรอบของเราถูกนับเป็นจุดติดตาม
+    // เขียนสลับสองบัฟเฟอร์: ไม่มี allocate ใหม่ทุกเฟรม (เดิมสร้าง Rect ใหม่ทุกกรอบทุก vsync -> GC กระตุก)
+    private var maskA = ArrayList<Rect>()
+    private var maskB = ArrayList<Rect>()
+    private var maskUseA = true
+    private var maskKeyX = Float.NaN; private var maskKeyY = Float.NaN; private var maskKeyS = Float.NaN
+    private var maskKeyN = -1; private var maskKeyBX = Int.MIN_VALUE; private var maskKeyBY = Int.MIN_VALUE
+
+    private fun updateMask(force: Boolean = false) {
+        val n = container.childCount
+        val bl = btnLp
+        val bx = bl?.x ?: Int.MIN_VALUE
+        val by = bl?.y ?: Int.MIN_VALUE
+        if (!force && n == maskKeyN && bx == maskKeyBX && by == maskKeyBY &&
+            abs(tx - maskKeyX) < 1.2f && abs(ty - maskKeyY) < 1.2f && abs(sc - maskKeyS) < 0.001f) return
+        maskKeyN = n; maskKeyX = tx; maskKeyY = ty; maskKeyS = sc; maskKeyBX = bx; maskKeyBY = by
+        val dst = if (maskUseA) maskA else maskB
+        var k = 0
+        fun slot(): Rect {
+            if (k == dst.size) dst.add(Rect())
+            return dst[k++]
         }
-        btnLp?.let { l.add(Rect(it.x - 8, it.y - 8, it.x + it.width + 8, it.y + it.height + 8)) }
+        // เฟรมที่จับภาพล้าหลังตำแหน่งที่วาดอยู่ราว px/py: ขยายหน้ากากครอบช่วงนั้นด้วย
+        val ex = 10 + abs(px).toInt(); val ey = 10 + abs(py).toInt()
+        for (i in 0 until n) {
+            val p = container.getChildAt(i).layoutParams as FrameLayout.LayoutParams
+            slot().set((p.leftMargin * sc + tx + px).toInt() - ex, (p.topMargin * sc + ty + py).toInt() - ey,
+                ((p.leftMargin + p.width) * sc + tx + px).toInt() + ex, ((p.topMargin + p.height) * sc + ty + py).toInt() + ey)
+        }
+        if (bl != null) slot().set(bl.x - 8, bl.y - 8, bl.x + bl.width + 8, bl.y + bl.height + 8)
         val m = menu; val ml = menuLp
-        if (m != null && ml != null) l.add(Rect(ml.x - 8, ml.y - 8, ml.x + max(m.width, ml.width) + 8, ml.y + max(m.height, 1) + 8))
-        mask = l
+        if (m != null && ml != null) slot().set(ml.x - 8, ml.y - 8, ml.x + max(m.width, ml.width) + 8, ml.y + max(m.height, 1) + 8)
+        while (dst.size > k) dst.removeAt(dst.size - 1)
+        maskUseA = !maskUseA
+        mask = dst
     }
 
     // ---------- OCR + translate ----------
@@ -503,7 +546,17 @@ class OverlayService : Service() {
             else { y0 = 0; y1 = min(H, moved.toInt() + margin); if (pt in 1..H) y1 = max(y1, min(H, pt + 8)) }
             if (y1 - y0 < 48) { snap.bmp.recycle(); return }
             val crop = Bitmap.createBitmap(snap.bmp, 0, y0, W, y1 - y0)
-            val found = Ocr.run(crop, scope)
+            // กรอบที่วางอยู่แล้ว (พิกัด ณ เฟรมที่จับ) แปลงเป็นพิกัดในแถบ แล้วให้ Ocr ข้าม
+            // เดิมแถบใหม่ทับกรอบเก่า -> OCR อ่านข้อความไทยของเราเองแล้วสร้างกรอบซ้ำ
+            val ex = ArrayList<Rect>()
+            for (i in 0 until container.childCount) {
+                val p = container.getChildAt(i).layoutParams as FrameLayout.LayoutParams
+                val r = Rect((p.leftMargin * ps.s + ps.tx).toInt(), (p.topMargin * ps.s + ps.ty).toInt(),
+                    ((p.leftMargin + p.width) * ps.s + ps.tx).toInt(), ((p.topMargin + p.height) * ps.s + ps.ty).toInt())
+                r.offset(0, -y0)
+                ex.add(r)
+            }
+            val found = Ocr.run(crop, scope, exclude = ex)
             crop.recycle(); snap.bmp.recycle()
             found.items.forEach { it.r.offset(0, y0) }
             // ขอบจอจริงเฉพาะด้านที่แถบครอบถึง ; ด้านที่ไม่ได้ครอบ ใช้ตำแหน่งที่เลื่อนตามมา
@@ -515,18 +568,25 @@ class OverlayService : Service() {
         } finally { busy = false; ui(false) }
     }
 
-    /** items อยู่ในพิกัดหน้าจอ ณ เวลา snapshot (s0,x0,y0) -> แปลงเป็น local; วางกรอบทันที แล้วเติมข้อความไทยเมื่อแปลเสร็จ */
+    /**
+     * items อยู่ในพิกัดหน้าจอ ณ เวลา snapshot (s0,x0,y0) -> แปลงเป็น local; วางกรอบทันที แล้วเติมข้อความไทยเมื่อแปลเสร็จ
+     *
+     * กันกรอบซ้ำ: ข้อความต้นฉบับเดียวกัน + ทับกันแม้นิดเดียว / ทับกันเกินครึ่งของกรอบเล็ก / ซ้ำภายในชุดเดียวกัน
+     */
     private suspend fun addItems(f: Found, s0: Float, x0: Float, y0: Float, whole: Boolean, replace: List<View>? = null) {
         val items = f.items
         if (whole) { statTotal = 0; statDone = 0 }
-        if (!active || items.isEmpty()) { replace?.forEach { container.removeView(it) }; return }
+        if (!active || items.isEmpty()) { replace?.forEach { container.removeView(it) }; updateMask(true); return }
         val views = ArrayList<Pair<TextView, Item>>()
+        val placed = ArrayList<RectF>()
         for (item in items) {
             val r = item.r
             val pd = item.pad
             val l = (r.left - pd - x0) / s0; val t = (r.top - pd - y0) / s0
             val w = (r.width() + 2 * pd) / s0; val h = (r.height() + 2 * pd) / s0
+            if (w < 4f || h < 4f) continue
             val nr = RectF(l, t, l + w, t + h)
+            val aNew = w * h
             var skip = false
             for (j in container.childCount - 1 downTo 0) {
                 val cv = container.getChildAt(j)
@@ -534,20 +594,32 @@ class OverlayService : Service() {
                 val p = cv.layoutParams as FrameLayout.LayoutParams
                 val er = RectF(p.leftMargin.toFloat(), p.topMargin.toFloat(), (p.leftMargin + p.width).toFloat(), (p.topMargin + p.height).toFloat())
                 val ix = RectF(er)
-                if (ix.intersect(nr)) {
-                    val small = minOf(er.width() * er.height(), nr.width() * nr.height())
-                    if (ix.width() * ix.height() > 0.3f * small) {
-                        if (nr.width() * nr.height() > 1.3f * er.width() * er.height()) container.removeViewAt(j) else skip = true
-                    }
+                if (!ix.intersect(nr)) continue
+                val ov = ix.width() * ix.height()
+                val aOld = er.width() * er.height()
+                // ข้อความต้นฉบับเดียวกัน + ทับกันนิดเดียว = กรอบเดิมที่ถูกสแกนซ้ำ (สาเหตุหลักของคำแปลซ้ำ)
+                if (cv.tag == item.text && ov > 0.03f * min(aOld, aNew)) { skip = true; break }
+                // ทับกันเกินครึ่งของกรอบเล็ก = กรอบเดียวกันแต่ตำแหน่งขยับ: แทนที่เมื่ออันใหม่ใหญ่กว่าเดิมชัด ๆ
+                if (ov > 0.5f * min(aOld, aNew)) {
+                    if (aNew > 1.25f * aOld) container.removeViewAt(j) else { skip = true; break }
                 }
             }
             if (skip) continue
-            val tv = makeTv(item.bg, item.ink, item.patch)
+            for (pr in placed) {
+                val ix = RectF(pr)
+                if (!ix.intersect(nr)) continue
+                if (ix.width() * ix.height() > 0.5f * min(pr.width() * pr.height(), aNew)) { skip = true; break }
+            }
+            if (skip) continue
+            placed.add(nr)
+            val tv = makeTv(item.bg, item.ink)
+            tv.tag = item.text
+            applyPatch(tv, item.patch, w.toInt(), h.toInt())
             tv.visibility = View.INVISIBLE   // ยังไม่มีคำแปล: ไม่ให้กล่องเปล่าบังต้นฉบับ
             container.addView(tv, FrameLayout.LayoutParams(w.toInt(), h.toInt()).apply { leftMargin = l.toInt(); topMargin = t.toInt() })
             views.add(Pair(tv, item))
         }
-        updateMask()
+        updateMask(true)
         statTotal += views.size
         // คำแปลเริ่มทำงานตั้งแต่ตอนหากรอบ ส่วนใหญ่จึงเสร็จแล้ว/ใกล้เสร็จตอนมาถึงตรงนี้
         val th = try { f.tr.await() } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyMap<String, String?>() }
@@ -557,25 +629,27 @@ class OverlayService : Service() {
             val t = th[item.text]
             if (t.isNullOrBlank()) missing.add(Pair(tv, item)) else ready.add(Pair(tv, t))
         }
-        // คำนวณขนาดตัวอักษรทุกกรอบพร้อมกันนอก main thread แล้ววางทีเดียว (เดิม autosize วัดซ้ำบน main thread ทำให้เฟรมตกตอนเลื่อน)
-        val shown = coroutineScope { ready.map { (tv, t) -> async { place(tv, t) } }.awaitAll() }
+        // คำนวณขนาดตัวอักษรทุกกรอบพร้อมกันนอก main thread แล้ววางทีเดียว
+        // whole = สลับทั้งหน้า: ไม่ต้อง fade-in (กรอบเก่าถูกเอาออกในเฟรมเดียวกัน ไม่งั้นเหมือนภาพกระพริบ)
+        val fade = !whole
+        val shown = coroutineScope { ready.map { (tv, t) -> async { place(tv, t, fade) } }.awaitAll() }
         statDone += shown.count { it }
         // สลับกรอบเก่าออกในเฟรมเดียวกับที่กรอบใหม่ขึ้น ไม่มีช่วงว่างให้เห็นต้นฉบับกะพริบ
         replace?.forEach { container.removeView(it) }
-        updateMask()
-        // งานที่ไม่ควรค้าง busy: ลองกรอบที่แปลไม่ได้ซ้ำ + รอคำแปลจาก AI (ช้ากว่าแต่ดีกว่า) แล้วแทนที่
+        updateMask(true)
+        // งานที่ไม่ควรค้าง busy: ลองกรอบที่แปลไม่ได้ซ้ำ (ตัวแปลสำรอง) แล้วแทนที่
         scope.launch {
             if (missing.isNotEmpty()) {
                 delay(1200)
                 val again = Translator.translate(missing.map { it.second.text }.distinct(), strict = false, force = true)
                 val map = missing.map { it.second.text }.distinct().zip(again).toMap()
                 val fill = missing.mapNotNull { (tv, item) -> map[item.text]?.takeIf { it.isNotBlank() }?.let { Pair(tv, it) } }
-                val got = coroutineScope { fill.map { (tv, t) -> async { place(tv, t) } }.awaitAll() }
+                val got = coroutineScope { fill.map { (tv, t) -> async { place(tv, t, true) } }.awaitAll() }
                 statDone += got.count { it }
             }
             // ยังไม่มีคำแปลจริง ๆ -> เอากรอบออกให้เห็นต้นฉบับ
             for ((tv, _) in views) if (tv.parent === container && tv.visibility != View.VISIBLE) container.removeView(tv)
-            updateMask()
+            updateMask(true)
         }
     }
 
@@ -606,42 +680,55 @@ class OverlayService : Service() {
     }
 
     /** ใส่คำแปลลงกรอบ: คำนวณขนาดนอก main thread แล้วค่อยตั้งค่า + fade-in นุ่ม ๆ ; คืน true ถ้ากรอบนี้เพิ่งถูกแสดงครั้งแรก */
-    private suspend fun place(tv: TextView, text: String): Boolean {
+    private suspend fun place(tv: TextView, text: String, fade: Boolean = true): Boolean {
         if (tv.parent !== container) return false
         val shown = tv.visibility == View.VISIBLE
         if (shown && tv.text.toString() == text) return false
         val lp = tv.layoutParams; val w = lp.width; val h = lp.height; val bold = Prefs.bold
         val dm = resources.displayMetrics
-        val lo = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 7f, dm)
+        val lo = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 6f, dm)
         val hi = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, Prefs.maxSp * Prefs.fontScale / 100f, dm)
         val px = withContext(Dispatchers.Default) { fitPx(text, w, h, bold, lo, hi) }
         if (tv.parent !== container) return false
         tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, px)
         tv.text = text
         if (shown) return false
-        tv.alpha = 0f; tv.visibility = View.VISIBLE
-        tv.animate().alpha(1f).setDuration(160).start()
+        if (fade) {
+            tv.alpha = 0f; tv.visibility = View.VISIBLE
+            tv.animate().alpha(1f).setDuration(130).start()
+        } else { tv.alpha = 1f; tv.visibility = View.VISIBLE }
         return true
     }
 
     private fun luma(c: Int) = 0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c)
 
     /**
-     * patch = ภาพพื้นหลังกรอบที่ลบตัวอักษรเดิมแล้ว (Context Sequencer เติมสีจากสองข้างให้)
-     * ใช้สีตัวอักษรเดิมของต้นฉบับ + ขอบสีตรงข้าม เพื่อให้หน้าตาเหมือนหนังสือต้นฉบับและอ่านง่ายบนพื้นลายการ์ตูน
+     * พื้นหลัง: ถ้ามี patch (ภาพที่ลบตัวอักษรเดิมแล้ว) ใช้ภาพนั้น ไม่งั้นใช้สีพื้นทึบ bg
+     * สีตัวอักษรใช้สีเดิมของต้นฉบับ + ขอบสีตรงข้าม เพื่อให้หน้าตาเหมือนหนังสือและอ่านง่ายบนพื้นลายการ์ตูน
      */
-    private fun makeTv(bg: Int, ink: Int = 0, patch: Bitmap? = null) = TextView(this).apply {
+    private fun makeTv(bg: Int, ink: Int = 0) = TextView(this).apply {
         gravity = Gravity.CENTER; setPadding(4, 2, 4, 2)
         val il = luma(ink); val bl = luma(bg)
         val tc = if (abs(il - bl) < 45) (if (bl > 140) Color.BLACK else Color.WHITE) else ink
         setTextColor(tc)
         if (Prefs.outline) setShadowLayer(3.5f, 0f, 0f, if (luma(tc) < 128) Color.WHITE else Color.BLACK)
-        background = if (patch != null) android.graphics.drawable.BitmapDrawable(resources, patch)
-                     else GradientDrawable().apply { setColor(Color.rgb(Color.red(bg), Color.green(bg), Color.blue(bg))); cornerRadius = 10f }
+        background = GradientDrawable().apply { setColor(Color.rgb(Color.red(bg), Color.green(bg), Color.blue(bg))); cornerRadius = 10f }
         breakStrategy = Layout.BREAK_STRATEGY_BALANCED       // ตัดบรรทัดให้สมดุลเหมือนในกรอบคำพูด
         hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
         if (Prefs.bold) typeface = Typeface.DEFAULT_BOLD
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)   // ขนาดจริงคำนวณใน place()
+    }
+
+    /**
+     * ย่อภาพพื้นหลังให้เท่าขนาดวิว "ครั้งเดียว" แล้ววาดแบบ 1:1
+     * เดิม BitmapDrawable สเกลภาพใหม่ทุกเฟรมที่วาด (กรอบละหลายล้านพิกเซล) ทำให้เลื่อนแล้วสะดุด
+     */
+    private fun applyPatch(tv: TextView, patch: Bitmap?, w: Int, h: Int) {
+        if (patch == null) return
+        val pw = max(1, w); val ph = max(1, h)
+        val bmp = if (patch.width != pw || patch.height != ph)
+            Bitmap.createScaledBitmap(patch, pw, ph, true).also { patch.recycle() } else patch
+        tv.background = android.graphics.drawable.BitmapDrawable(resources, bmp).apply { isFilterBitmap = false }
     }
 
     private fun prune() {

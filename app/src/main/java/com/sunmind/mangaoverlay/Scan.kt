@@ -151,7 +151,7 @@ object Scan {
         lines = resolvePolarity(lines).toMutableList()
         if (o.validate) lines = validateLines(lines, gray, w, h, o.minInk).toMutableList()
         if (o.denoise) lines = denoiseLines(lines).toMutableList()
-        val blocks = readingOrder(buildBlocks(lines, o.blockGap), o.order, o.rtl)
+        val blocks = dedupeBlocks(readingOrder(buildBlocks(lines, o.blockGap), o.order, o.rtl))
         return ScanResult(gray, w, h, blocks)
     }
 
@@ -560,6 +560,27 @@ object Scan {
             for (l in sorted) { x0 = min(x0, l.x0); y0 = min(y0, l.y0); x1 = max(x1, l.x1); y1 = max(y1, l.y1) }
             Block(sorted[0].pol, sorted, x0, y0, x1, y1, sorted[0].layer)
         }
+    }
+
+    /**
+     * กันบล็อกซ้ำ: สองบล็อกที่ทับกันเกินครึ่งของบล็อกเล็กคือข้อความก้อนเดียวกัน
+     * (เกิดได้เมื่อเส้นถูกแบ่งกลุ่มเป็นสองบล็อก หรือขั้วสีเดียวกันถูกจับซ้ำ) เก็บอันที่ใหญ่กว่า คงลำดับการอ่านเดิม
+     */
+    private fun dedupeBlocks(bs: List<Block>): List<Block> {
+        if (bs.size <= 1) return bs
+        val area = LongArray(bs.size) { (bs[it].x1 - bs[it].x0).toLong() * (bs[it].y1 - bs[it].y0) }
+        val drop = BooleanArray(bs.size)
+        for (i in bs.indices.sortedByDescending { area[it] }) {
+            if (drop[i]) continue
+            for (j in bs.indices) {
+                if (j == i || drop[j] || area[j] > area[i]) continue
+                val ix = min(bs[i].x1, bs[j].x1) - max(bs[i].x0, bs[j].x0)
+                val iy = min(bs[i].y1, bs[j].y1) - max(bs[i].y0, bs[j].y0)
+                if (ix <= 0 || iy <= 0) continue
+                if (ix.toLong() * iy > 0.5 * min(area[i], area[j])) drop[j] = true
+            }
+        }
+        return if (drop.any { it }) bs.filterIndexed { i, _ -> !drop[i] } else bs
     }
 
     /** Recursive XY-cut : ลำดับการอ่านคงที่ ทั้งหน้าคอมิกและหลายคอลัมน์ */

@@ -135,11 +135,34 @@ object Ocr {
             }.awaitAll()
         }
 
-        val kept = ArrayList<Triple<Block, String, Float>>()
+        val read3 = ArrayList<Triple<Block, String, Float>>()
         for (i in blocks.indices) {
             val r = read[i] ?: continue
-            kept.add(Triple(blocks[i], r.first, r.second))
+            read3.add(Triple(blocks[i], r.first, r.second))
         }
+        // กันแปลซ้ำ: บล็อกที่ทับกันและอ่านได้ข้อความเดียวกัน (หรือทับกันเกือบทั้งหมด) เก็บก้อนเดียว
+        // เกิดบ่อยเมื่อกรอบถูกตัดที่ขอบจอแล้วสแกนแถบใหม่ทับ หรือ dark/light จับข้อความเดียวกัน
+        val kept = ArrayList<Triple<Block, String, Float>>()
+        val drop = BooleanArray(read3.size)
+        val area = LongArray(read3.size) { i ->
+            val b = read3[i].first
+            (b.x1 - b.x0).toLong() * (b.y1 - b.y0)
+        }
+        for (i in read3.indices.sortedByDescending { area[it] }) {
+            if (drop[i]) continue
+            for (j in read3.indices) {
+                if (j == i || drop[j] || area[j] > area[i]) continue
+                val a = read3[i].first; val b = read3[j].first
+                val ix = min(a.x1, b.x1) - max(a.x0, b.x0)
+                val iy = min(a.y1, b.y1) - max(a.y0, b.y0)
+                if (ix <= 0 || iy <= 0) continue
+                val inter = ix.toLong() * iy
+                val small = min(area[i], area[j])
+                val same = key(read3[i].second) == key(read3[j].second)
+                if (inter > 0.5 * small || (same && inter > 0.12 * small)) drop[j] = true
+            }
+        }
+        for (i in read3.indices) if (!drop[i]) kept.add(read3[i])
         if (kept.isEmpty()) return Found(emptyList(), CompletableDeferred(emptyMap()), cutB, cutT)
 
         val texts = kept.map { it.second }.distinct()
@@ -157,6 +180,9 @@ object Ocr {
         }
         return Found(items, tr, cutB, cutT)
     }
+
+    /** คีย์เทียบข้อความ (ตัดช่องว่าง/วรรคตอน/ตัวพิมพ์) ใช้ตรวจว่าสองกรอบอ่านได้ข้อความเดียวกัน */
+    private fun key(s: String) = s.lowercase().filter { it.isLetterOrDigit() }
 
     /** แก้ที่ OCR อ่านผิดบ่อยในฟอนต์มังงะ */
     private fun clean(s0: String): String {
