@@ -1,0 +1,38 @@
+name: zig-wasm
+on:
+  push:
+    branches: [main]
+    paths: ['tools/context-sequencer/**']
+  pull_request:
+    paths: ['tools/context-sequencer/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Build zcore.wasm with Zig
+        run: |
+          pip install ziglang==0.17.1
+          cd tools/context-sequencer
+          ./build.sh
+      - name: Smoke test
+        run: |
+          node -e "
+          const fs=require('fs');
+          const z=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('tools/context-sequencer/zcore.wasm')),{}).exports;
+          const n=4, pi=z.alloc(n*4), po=z.alloc(n);
+          new Uint8Array(z.memory.buffer,pi,n*4).set([255,255,255,255, 0,0,0,255, 255,0,0,255, 0,255,0,255]);
+          z.gray(pi,po,n);
+          const g=Array.from(new Uint8Array(z.memory.buffer,po,n));
+          if (JSON.stringify(g)!==JSON.stringify([255,0,76,149])) { console.error('bad gray', g); process.exit(1); }
+          console.log('ok', g);"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: context-sequencer-${{ github.run_number }}
+          path: tools/context-sequencer/index.html

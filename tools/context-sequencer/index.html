@@ -1,0 +1,1758 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Context Sequencer v6 (Zig/WASM)</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: 'Segoe UI', 'Noto Sans Thai', sans-serif; background: #121212; color: #e0e0e0; margin: 0; padding: 20px; }
+  .container { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 20px; max-width: 1700px; margin: auto; align-items: start; }
+  @media (max-width: 900px) { body { padding: 16px; } .container { grid-template-columns: minmax(0, 1fr); } }
+  .panel { background: #1e1e1e; padding: 16px; border-radius: 8px; min-width: 0; }
+  h2 { color: #00E5FF; font-size: 1.1rem; border-bottom: 1px solid #333; padding-bottom: 10px; margin-top: 0; }
+  fieldset { border: 1px solid #383838; border-radius: 6px; background: #262626; margin: 0 0 12px; padding: 10px 14px; }
+  legend { color: #00E5FF; font-size: .85rem; padding: 0 6px; }
+  label { display: block; font-size: .9rem; color: #bbb; margin: 8px 0 2px; }
+  label b { color: #fff; }
+  label.check { display: flex; gap: 8px; align-items: center; }
+  input[type=range] { width: 100%; }
+  input[type=file], select { width: 100%; background: #333; color: #fff; border: 1px solid #444; border-radius: 4px; padding: 8px; }
+  small { color: #8a8a8a; display: block; }
+  button { background: #00E5FF; color: #000; border: 0; padding: 10px 16px; border-radius: 6px; font-weight: bold; font-size: .95rem; cursor: pointer; }
+  button.alt { background: #3a3a3a; color: #eee; }
+  button:disabled { background: #555; color: #999; cursor: default; }
+  button.small { padding: 3px 10px; font-size: .78rem; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
+  .row > button { flex: 1; }
+  #status { color: #FFD54F; text-align: center; min-height: 1.4em; }
+  canvas { max-width: 100%; height: auto; border: 1px solid #444; background: #000; display: block; margin: 6px 0 14px; }
+  canvas:not([data-ready]) { display: none; }
+  summary { cursor: pointer; color: #aaa; margin: 8px 0; }
+  #logBox { background: #0a0a0a; color: #00ffcc; font-family: monospace; padding: 12px; height: 220px; overflow-y: auto; white-space: pre-wrap; font-size: .8rem; border-radius: 6px; }
+  .block { background: #252525; border-left: 4px solid #E91E63; padding: 12px; margin-bottom: 12px; border-radius: 4px; }
+  .block header { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+  .meta { color: #999; font-size: .8rem; }
+  .line { font-family: monospace; font-size: .82rem; color: #00E5FF; margin: 3px 0; }
+  .chip { display: inline-block; background: #333; color: #ddd; padding: 1px 6px; border-radius: 3px; margin: 0 4px 2px 0; }
+  .thumb { max-width: 100%; background: #fff; border-radius: 3px; margin-top: 6px; display: block; }
+  textarea.tr { border-color: #00E5FF; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  textarea { width: 100%; margin-top: 8px; background: #111; color: #fff; border: 1px solid #444; border-radius: 4px; padding: 8px; font: inherit; resize: vertical; }
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="panel">
+    <h2>1. อัปโหลด &amp; ตั้งค่า</h2>
+    <input type="file" id="imageInput" accept="image/*" aria-label="เลือกภาพ">
+
+    <fieldset style="margin-top:12px">
+      <legend>ตัดขอบ</legend>
+      <label for="topCrop">ขอบบน (แถบ URL): <b id="topCropVal"></b>%</label>
+      <input type="range" id="topCrop" min="0" max="30" step="0.5" value="12">
+      <label for="bottomCrop">ขอบล่าง (แถบเมนู): <b id="bottomCropVal"></b>%</label>
+      <input type="range" id="bottomCrop" min="0" max="30" step="0.5" value="6">
+      <small>พื้นที่สีแดงในภาพตัวอย่างจะไม่ถูกสแกน</small>
+    </fieldset>
+
+    <fieldset>
+      <legend>แยกตัวอักษร</legend>
+      <label for="polarity">สีตัวอักษร</label>
+      <select id="polarity">
+        <option value="both" selected>ตัวขาวตามสีที่เลือก + ตัวดำ (บอลลูน และกล่องข้อความบนภาพ)</option>
+        <option value="color">เลือกสีเอง (ตัวหนังสือบนภาพ / ถูกเส้นทับ)</option>
+        <option value="auto">อัตโนมัติ (บอลลูนคำพูด / เอกสาร)</option>
+        <option value="dark">ตัวเข้ม บนพื้นสว่าง</option>
+        <option value="light">ตัวสว่าง บนพื้นเข้ม</option>
+      </select>
+      <div id="colorOpts">
+        <label for="textColor">สีตัวอักษร (หรือแตะที่ตัวอักษรในภาพต้นฉบับเพื่อดูดสี)</label>
+        <input type="color" id="textColor" value="#ffffff">
+        <label for="tol">ความคลาดเคลื่อนของสี: <b id="tolVal"></b></label>
+        <input type="range" id="tol" min="30" max="200" value="110">
+      </div>
+      <div id="adaptiveOpts">
+        <label for="sens">เกณฑ์ตัดสีเฉพาะจุด (Sauvola k): <b id="sensVal"></b></label>
+        <input type="range" id="sens" min="0.05" max="0.5" step="0.01" value="0.2">
+        <small>ค่าต่ำ = เก็บตัวอักษรจางได้มากขึ้น แต่มีสัญญาณรบกวนมากขึ้น</small>
+      </div>
+      <label for="minH">ความสูงตัวอักษรขั้นต่ำ: <b id="minHVal"></b> px</label>
+      <input type="range" id="minH" min="4" max="30" value="8">
+      <label for="maxH">ความสูงตัวอักษรสูงสุด: <b id="maxHVal"></b>% ของความกว้างภาพ</label>
+      <input type="range" id="maxH" min="3" max="30" value="12">
+      <label class="check"><input type="checkbox" id="faded" checked> กู้ตัวอักษรที่จางใต้เงา (ต่อจากบรรทัดที่เจอ)</label>
+      <label class="check"><input type="checkbox" id="denoise" checked> กรองกล่องรบกวน (บรรทัดที่มีตัวอักษรไม่เกิน 2 ตัว เมื่อภาพมีข้อความจริงอยู่แล้ว)</label>
+      <label class="check"><input type="checkbox" id="validate" checked> กรองตัวอักษรเท็จ (เส้นบางแนวตั้ง เศษเล็ก คอนทราสต์ต่ำ ที่ไม่ใช่ตัวหนังสือจริง)</label>
+      <label for="minInk">คอนทราสต์ขั้นต่ำของตัวอักษร: <b id="minInkVal"></b></label>
+      <input type="range" id="minInk" min="10" max="100" value="40">
+      <small>ค่าสูง = กรองเข้มขึ้น ถ้าตัวอักษรจางจริงๆ หายไปให้ลดค่านี้ กรอบที่ถูกตัดจะเป็นสีส้มในภาพ Debug</small>
+      <label for="minParts">จำนวนชิ้นขั้นต่ำต่อบรรทัด: <b id="minPartsVal"></b></label>
+      <input type="range" id="minParts" min="1" max="5" value="2">
+    </fieldset>
+
+    <fieldset id="repairBox">
+      <legend>ลบเส้นเข้มที่ทับตัวอักษรสว่าง</legend>
+      <label class="check"><input type="checkbox" id="repair" checked> เปิดใช้การลบเส้นทับ</label>
+      <label for="repairDir">ทิศของเส้นที่ทับ</label>
+      <select id="repairDir">
+        <option value="v">แนวตั้ง / เกือบตั้ง</option>
+        <option value="h">แนวนอน / เกือบนอน</option>
+        <option value="both">ทั้งสองทิศ</option>
+      </select>
+      <label for="maxGap">เส้นกว้างสุด: <b id="maxGapVal"></b> px</label>
+      <input type="range" id="maxGap" min="2" max="40" value="14">
+      <label class="check"><input type="checkbox" id="autoDark" checked> คำนวณเกณฑ์ความเข้มของเส้นอัตโนมัติ</label>
+      <label for="darkT">ถ้าปิดอัตโนมัติ: นับเป็นเส้นเมื่อความสว่างต่ำกว่า <b id="darkTVal"></b></label>
+      <input type="range" id="darkT" min="20" max="180" value="95" disabled>
+      <label class="check"><input type="checkbox" id="complete" checked> เติมตัวอักษรที่ถูกบังกว้าง (จับคู่แม่แบบจากตัวอักษรอื่นในภาพ)</label>
+      <small>ใช้ได้กับเส้นที่เข้มกว่าพื้นหลัง ส่วนวัตถุที่บังกว้างจะเติมได้เฉพาะตัวที่ยังเห็นเศษให้ยืนยัน</small>
+    </fieldset>
+
+    <fieldset>
+      <legend>บริบท &amp; ลำดับการอ่าน</legend>
+      <label for="wordGap">แยกคำเมื่อช่องว่างเกิน: <b id="wordGapVal"></b> × ความสูงตัวอักษร</label>
+      <input type="range" id="wordGap" min="0.06" max="1" step="0.02" value="0.2">
+      <label for="lineGap">ช่องว่างสูงสุดในบรรทัดเดียวกัน: <b id="lineGapVal"></b> × ความสูง</label>
+      <input type="range" id="lineGap" min="0.4" max="3" step="0.1" value="1.2">
+      <label for="blockGap">ระยะห่างบรรทัดสูงสุดในกล่องเดียวกัน: <b id="blockGapVal"></b> × ความสูง</label>
+      <input type="range" id="blockGap" min="0.3" max="3" step="0.1" value="1.5">
+      <label for="order">รูปแบบหน้า</label>
+      <select id="order">
+        <option value="rows">คอมิก / หน้าเว็บ (บนลงล่างก่อน)</option>
+        <option value="columns">เอกสารหลายคอลัมน์ (จบคอลัมน์ก่อน)</option>
+      </select>
+      <label class="check"><input type="checkbox" id="rtl"> อ่านจากขวาไปซ้าย (มังงะ)</label>
+    </fieldset>
+
+    <div class="row"><button id="processBtn" disabled>สแกนและจัดลำดับ</button></div>
+    <div id="status" role="status">เลือกภาพเพื่อเริ่ม</div>
+
+    <canvas id="resultCanvas"></canvas>
+    <label class="check"><input type="checkbox" id="showWords" checked> แสดงกรอบคำ</label>
+    <details open><summary>ภาพที่แทนที่ข้อความด้วยคำแปลแล้ว</summary><canvas id="overlayCanvas"></canvas></details>
+    <details open><summary>ภาพต้นฉบับ / พื้นที่ตัดขอบ</summary><canvas id="previewCanvas"></canvas></details>
+    <details><summary>Debug: ดำ = ใช้งาน, แดง = ส่วนที่เติม, เทา = ถูกกรองออก, กรอบส้ม = ตัดทิ้งเพราะไม่ใช่ตัวอักษร</summary><canvas id="debugCanvas"></canvas></details>
+  </div>
+
+  <div class="panel">
+    <h2>2. โครงสร้างบริบท (Context Tree)</h2>
+    <fieldset>
+      <legend>OCR (ไม่บังคับ)</legend>
+      <label for="lang">ภาษา</label>
+      <select id="lang">
+        <option value="auto" selected>ตามภาษาต้นทาง (แนะนำ เร็วสุด)</option>
+        <option value="tha+eng">ไทย + อังกฤษ</option>
+        <option value="eng">อังกฤษ</option>
+        <option value="tha">ไทย</option>
+        <option value="jpn">ญี่ปุ่น</option>
+        <option value="kor">เกาหลี</option>
+        <option value="chi_sim">จีนตัวย่อ</option>
+      </select>
+      <label class="check"><input type="checkbox" id="fixIL" checked> แก้ I / l / 1 / | อัตโนมัติจากบริบทคำ</label>
+      <label class="check"><input type="checkbox" id="dropGarbage" checked> ตัดกล่องที่ OCR อ่านไม่ออกทิ้งอัตโนมัติ (ไม่ใช่ตัวหนังสือจริง)</label>
+      <div class="row"><button id="ocrBtn" disabled>อ่านข้อความ (OCR)</button></div>
+      <small>ใช้ Tesseract.js ซึ่งดาวน์โหลดจาก cdn.jsdelivr.net เมื่อกดครั้งแรก จึงต้องต่ออินเทอร์เน็ต ส่วนการสแกนด้านซ้ายทำงานออฟไลน์ได้</small>
+    </fieldset>
+    <fieldset>
+      <legend>แปลภาษา (Google Translate ฟรี)</legend>
+      <div class="two">
+        <div><label for="srcLang">แปลจาก</label>
+          <select id="srcLang"><option value="en" selected>อังกฤษ</option><option value="auto">ตรวจจับอัตโนมัติ</option><option value="ja">ญี่ปุ่น</option><option value="ko">เกาหลี</option><option value="zh-CN">จีน</option></select></div>
+        <div><label for="dstLang">แปลเป็น</label>
+          <select id="dstLang"><option value="th" selected>ไทย</option><option value="en">อังกฤษ</option></select></div>
+      </div>
+      <div class="row"><button id="translateBtn" disabled>แปลทุกกล่อง</button></div>
+      <small>ใช้ endpoint ของ Google Translate ที่ไม่ต้องใช้คีย์ ต้องต่ออินเทอร์เน็ต กล่องที่แก้คำแปลเองไว้จะไม่ถูกแปลทับ ยกเว้นข้อความต้นฉบับเปลี่ยน</small>
+    </fieldset>
+
+    <fieldset>
+      <legend>แทนที่ข้อความลงในภาพ</legend>
+      <label for="eraseMode">วิธีลบข้อความเดิม</label>
+      <select id="eraseMode">
+        <option value="text" selected>ลบเฉพาะตัวอักษร แล้วเกลี่ยพื้นหลังมาเติม</option>
+        <option value="box">ถมทั้งกล่อง (เหมาะกับบอลลูนพื้นเรียบ)</option>
+      </select>
+      <label for="eraseR">ขยายรอยลบรอบตัวอักษร: <b id="eraseRVal"></b> px</label>
+      <input type="range" id="eraseR" min="0" max="8" value="3">
+      <label for="fontScale">ขนาดตัวอักษรคำแปล: <b id="fontScaleVal"></b> ×</label>
+      <input type="range" id="fontScale" min="0.5" max="1.6" step="0.05" value="1">
+      <label for="boxPad">ขยายพื้นที่วางข้อความ: <b id="boxPadVal"></b> %</label>
+      <input type="range" id="boxPad" min="0" max="60" value="12">
+      <div class="row">
+        <button id="overlayBtn" disabled>สร้างภาพแทนที่ข้อความ</button>
+        <button class="alt" id="saveBtn" disabled>บันทึกเป็น PNG</button>
+      </div>
+      <div class="row"><button class="alt" id="allBtn" disabled>ทำต่อเนื่อง: OCR → แปล → วางทับ</button></div>
+    </fieldset>
+
+    <div class="row">
+      <button class="alt" id="copyBtn" disabled>คัดลอกข้อความ</button>
+      <button class="alt" id="jsonBtn" disabled>ดาวน์โหลด JSON</button>
+    </div>
+    <div id="tree"></div>
+    <h2>3. Logs</h2>
+    <div id="logBox">พร้อมทำงาน</div>
+  </div>
+</div>
+
+<script id="wasmB64" type="text/plain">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</script>
+<script id="mainScript">
+'use strict';
+const MAX_WIDTH = 1600, MAX_PIXELS = 8e6;
+const TESSERACT_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.min.js';
+const $ = id => document.getElementById(id);
+
+// ============================================================
+// 1) ประมวลผลภาพ
+// ============================================================
+function toGrayJS(rgba, n) {
+  const gray = new Uint8Array(n);
+  for (let i = 0, p = 0; i < n; i++, p += 4)
+    gray[i] = (rgba[p] * 299 + rgba[p + 1] * 587 + rgba[p + 2] * 114) / 1000;
+  return gray;
+}
+
+// Sauvola adaptive threshold: ได้ mask ทั้งตัวเข้มและตัวสว่างในรอบเดียว
+// ใช้ผลรวมแบบเลื่อนหน้าต่าง จึงใช้หน่วยความจำเพิ่มแค่ระดับ O(width)
+function adaptiveMasksJS(gray, w, h, win, k, MIN_CONTRAST = 12, want) {
+  const r = win >> 1, wantD = want !== 'light', wantL = want !== 'dark';
+  const dark = wantD ? new Uint8Array(w * h) : null, light = wantL ? new Uint8Array(w * h) : null;
+  const col = new Float64Array(w), colSq = new Float64Array(w);
+  const addRow = (y, sign) => {
+    for (let x = 0, i = y * w; x < w; x++, i++) { const v = gray[i]; col[x] += sign * v; colSq[x] += sign * v * v; }
+  };
+  for (let y = 0; y <= Math.min(r, h - 1); y++) addRow(y, 1);
+  for (let y = 0; y < h; y++) {
+    if (y > 0) {
+      if (y + r < h) addRow(y + r, 1);
+      if (y - r - 1 >= 0) addRow(y - r - 1, -1);
+    }
+    const rows = Math.min(h - 1, y + r) - Math.max(0, y - r) + 1;
+    let s = 0, sq = 0;
+    for (let x = 0; x <= Math.min(r, w - 1); x++) { s += col[x]; sq += colSq[x]; }
+    for (let x = 0; x < w; x++) {
+      if (x > 0) {
+        if (x + r < w) { s += col[x + r]; sq += colSq[x + r]; }
+        if (x - r - 1 >= 0) { s -= col[x - r - 1]; sq -= colSq[x - r - 1]; }
+      }
+      const n = rows * (Math.min(w - 1, x + r) - Math.max(0, x - r) + 1);
+      const m = s / n, sd = Math.sqrt(Math.max(0, sq / n - m * m));
+      const f = 1 + k * (sd / 128 - 1);
+      const i = y * w + x, v = gray[i];
+      if (wantD && v < m * f && m - v > MIN_CONTRAST) dark[i] = 1;
+      if (wantL) { const iv = 255 - v, im = 255 - m; if (iv < im * f && im - iv > MIN_CONTRAST) light[i] = 1; }
+    }
+  }
+  return { dark, light };
+}
+
+// แยกตัวอักษรด้วยระยะห่างสีใน RGB
+function colorMaskJS(rgba, n, [r, g, b], tol) {
+  const mask = new Uint8Array(n), t2 = tol * tol;
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    const dr = rgba[p] - r, dg = rgba[p + 1] - g, db = rgba[p + 2] - b;
+    if (dr * dr + dg * dg + db * db <= t2) mask[i] = 1;
+  }
+  return mask;
+}
+
+// หาเกณฑ์ "เข้มพอจะเป็นเส้น" จากความสว่างของพื้นรอบๆ ชิ้นส่วนที่ขนาดเหมือนตัวอักษร
+// เกณฑ์ตายตัวใช้ไม่ได้ เพราะบนพื้นเข้ม ตัวพื้นเองจะถูกมองเป็นเส้นแล้วโดนถม
+function autoDarkThreshold(rgba, gray, w, h, textColor, tol, minH, maxH) {
+  const mask = colorMask(rgba, w * h, textColor, tol);
+  const { comps } = connectedComponents(mask, w, h, 'color');
+  const { glyphs } = classify(comps, minH, maxH);
+  const near = dilate(mask, w, h, 2);   // กันขอบเบลอของตัวอักษร 2px
+  const hist = new Float64Array(256);
+  let total = 0;
+  for (const g of glyphs)
+    for (let y = Math.max(0, g.y0 - 6); y < Math.min(h, g.y1 + 6); y++)
+      for (let x = Math.max(0, g.x0 - 6); x < Math.min(w, g.x1 + 6); x++)
+        if (!near[y * w + x]) { hist[gray[y * w + x]]++; total++; }
+  if (!total) return null;
+  let seen = 0, median = 0;
+  while (median < 255 && (seen += hist[median]) < total / 2) median++;
+  return Math.round(median * 0.8);
+}
+
+// ลบเส้นเข้มบางๆ ออกจากภาพสี (ก่อนแยกตัวอักษร) โดยเกลี่ยสีจากสองข้างของเส้นเข้ามาแทน
+//   เส้นพาดกลางตัวอักษร -> สองข้างเป็นสีตัวอักษร -> รอยผ่าถูกเติม
+//   เส้นอยู่ในช่องว่าง   -> สองข้างเป็นสีพื้น     -> ช่องว่างยังอยู่ ตัวอักษรไม่ติดกัน
+function inpaintDarkLinesJS(rgba, w, h, o, gray0) {
+  const FRINGE = 1;   // รวมขอบเบลอรอบเส้นอีกข้างละ 1px (ทดลองแล้วกว้างกว่านี้กินเนื้อตัวอักษร)
+  const out = rgba.slice(), changed = new Uint8Array(w * h);
+  let first = true;
+  const pass = alongX => {   // alongX = เกลี่ยตามแนวนอน (ใช้กับเส้นแนวตั้ง)
+    const src = out.slice(), gray = first && gray0 ? gray0 : toGray(src, w * h);
+    first = false;
+    const outer = alongX ? h : w, inner = alongX ? w : h;
+    const at = (a, b) => alongX ? a * w + b : b * w + a;
+    const occ = new Uint8Array(inner);
+    for (let a = 0; a < outer; a++) {
+      occ.fill(0);
+      for (let b = 0; b < inner; b++)
+        if (gray[at(a, b)] < o.darkT) occ.fill(1, Math.max(0, b - FRINGE), Math.min(inner, b + FRINGE + 1));
+      for (let b = 0; b < inner; b++) {
+        if (!occ[b]) continue;
+        let end = b;
+        while (end < inner && occ[end]) end++;
+        if (b > 0 && end < inner && end - b <= o.maxGap + FRINGE * 2) {
+          const left = at(a, b - 1) * 4, right = at(a, end) * 4;
+          for (let c = b; c < end; c++) {
+            const t = (c - b + 1) / (end - b + 1), i = at(a, c);
+            for (let k = 0; k < 3; k++) out[i * 4 + k] = src[left + k] * (1 - t) + src[right + k] * t;
+            changed[i] = 1;
+          }
+        }
+        b = end;
+      }
+    }
+  };
+  if (o.repairDir !== 'h') pass(true);
+  if (o.repairDir !== 'v') pass(false);
+  return { rgba: out, changed };
+}
+
+// Connected components (8 ทิศ) พร้อม label map สำหรับตัดภาพส่ง OCR
+// สแกนสองรอบแบบ union-find (เร็วกว่า flood fill เพราะไม่ต้องกระโดดไปมาในหน่วยความจำ)
+// เลขก้อนเรียงตามพิกเซลแรกของก้อนในลำดับสแกนบน->ล่าง ซ้าย->ขวา เหมือนเดิมทุกประการ
+function connectedComponentsJS(mask, w, h, pol) {
+  const n = w * h, labels = new Int32Array(n), parent = new Int32Array(((w + 1) >> 1) * ((h + 1) >> 1) + 2);
+  let next = 1;
+  const find = a => { while (parent[a] !== a) a = parent[a] = parent[parent[a]]; return a; };
+  const join = (a, b) => { a = find(a); b = find(b); if (a < b) parent[b] = a; else if (b < a) parent[a] = b; return a < b ? a : b; };
+  for (let y = 0, i = 0; y < h; y++) {
+    for (let x = 0; x < w; x++, i++) {
+      if (!mask[i]) continue;
+      let l = x > 0 ? labels[i - 1] : 0;
+      if (y > 0) {
+        const up = i - w, nn = labels[up];
+        if (nn) l = l ? join(l, nn) : nn;   // NW และ NE ที่ติดกับ N ถูกรวมกับ N ไว้แล้วตอนสแกนแถวบน
+        else {
+          const nw = x > 0 ? labels[up - 1] : 0, ne = x < w - 1 ? labels[up + 1] : 0;
+          if (nw) l = l ? join(l, nw) : nw;
+          if (ne) l = l ? join(l, ne) : ne;
+        }
+      }
+      if (!l) { l = next; parent[next] = next; next++; }
+      labels[i] = l;
+    }
+  }
+  // รอบสอง: ยุบเป็นเลขก้อนตามลำดับพิกเซลแรก พร้อมเก็บพื้นที่และกรอบ
+  const ids = new Int32Array(next), comps = [];
+  for (let y = 0, i = 0; y < h; y++) {
+    for (let x = 0; x < w; x++, i++) {
+      const p = labels[i];
+      if (!p) continue;
+      const r = find(p);
+      let id = ids[r], c;
+      if (!id) { id = ids[r] = comps.length + 1; c = { id, pol, area: 0, x0: x, y0: y, x1: x, y1: y, w: 0, h: 0 }; comps.push(c); }
+      else c = comps[id - 1];
+      labels[i] = id; c.area++;
+      if (x < c.x0) c.x0 = x; if (x > c.x1) c.x1 = x; c.y1 = y;
+    }
+  }
+  for (const c of comps) { c.x1++; c.y1++; c.w = c.x1 - c.x0; c.h = c.y1 - c.y0; }   // x1, y1 เป็นขอบแบบ exclusive
+  return { labels, comps };
+}
+
+function classify(comps, minH, maxH) {
+  const glyphs = [], marks = [];
+  for (const c of comps) {
+    if (c.area < 4 || c.h > maxH || c.w > maxH * 6) continue;
+    if (c.h >= minH) {
+      const fill = c.area / (c.w * c.h);
+      if (c.w / c.h > 12 || (fill < 0.08 && c.h > 20)) continue;   // เส้นคั่น / กรอบ
+      glyphs.push(c);
+    } else if (c.w <= maxH) marks.push(c);   // จุด สระ วรรณยุกต์
+  }
+  return { glyphs, marks };
+}
+
+// ตัดรูภายในตัวอักษร (เช่น O, D, A) ที่โผล่มาในอีกขั้วสี
+function dropHoles(sets) {
+  if (sets.length < 2) return;
+  const CELL = 64, dead = new Set();
+  const inside = (a, b) => a.x0 >= b.x0 && a.y0 >= b.y0 && a.x1 <= b.x1 && a.y1 <= b.y1 && a.w * a.h < b.w * b.h * 0.8;
+  for (const [inner, outer] of [[sets[0], sets[1]], [sets[1], sets[0]]]) {
+    const grid = new Map(), children = new Map();
+    for (const c of [...inner.glyphs, ...inner.marks]) {
+      const key = ((c.x0 / CELL) | 0) + ',' + ((c.y0 / CELL) | 0);
+      if (!grid.has(key)) grid.set(key, []);
+      grid.get(key).push(c);
+    }
+    for (const b of outer.glyphs) {
+      const found = [];
+      for (let gy = (b.y0 / CELL) | 0; gy <= ((b.y1 / CELL) | 0); gy++)
+        for (let gx = (b.x0 / CELL) | 0; gx <= ((b.x1 / CELL) | 0); gx++)
+          for (const a of grid.get(gx + ',' + gy) || []) if (inside(a, b)) found.push(a);
+      if (found.length) children.set(b, found);
+    }
+    for (const [b, found] of children) {
+      // ตัวอักษรมีรูไม่เกิน 2-3 รู ถ้ามีของข้างในมากกว่านั้น แปลว่าเป็นป้าย/ปุ่ม
+      if (found.filter(c => c.area >= 12).length >= 4) dead.add(b);
+      else found.forEach(a => dead.add(a));
+    }
+  }
+  for (const s of sets) { s.glyphs = s.glyphs.filter(c => !dead.has(c)); s.marks = s.marks.filter(c => !dead.has(c)); }
+}
+
+// ============================================================
+// 2) จัดโครงสร้างบริบท: บรรทัด -> คำ -> กล่อง -> ลำดับการอ่าน
+// ============================================================
+function unionFind(n) {
+  const p = Array.from({ length: n }, (_, i) => i);
+  const find = i => { while (p[i] !== i) i = p[i] = p[p[i]]; return i; };
+  return { find, join: (a, b) => { p[find(a)] = find(b); } };
+}
+function groupsOf(items, uf) {
+  const m = new Map();
+  items.forEach((it, i) => { const r = uf.find(i); if (!m.has(r)) m.set(r, []); m.get(r).push(it); });
+  return [...m.values()];
+}
+function bbox(items) {
+  let x0 = Infinity, y0 = Infinity, x1 = 0, y1 = 0;
+  for (const c of items) { x0 = Math.min(x0, c.x0); y0 = Math.min(y0, c.y0); x1 = Math.max(x1, c.x1); y1 = Math.max(y1, c.y1); }
+  return { x0, y0, x1, y1 };
+}
+const quantile = (arr, q) => { const s = [...arr].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(s.length * q))]; };
+const overlapX = (a, b) => Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
+const overlapY = (a, b) => Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+
+function makeLine(glyphs, pol) {
+  return { pol, glyphs, marks: [], ...bbox(glyphs), h: quantile(glyphs.map(g => g.h), 0.7) };
+}
+
+function buildLines(set, pol, maxH, lineGap) {
+  const g = [...set.glyphs].sort((a, b) => a.x0 - b.x0), uf = unionFind(g.length);
+  for (let i = 0; i < g.length; i++) {
+    for (let j = i + 1; j < g.length && g[j].x0 - g[i].x1 <= lineGap * maxH; j++) {
+      const a = g[i], b = g[j], small = Math.min(a.h, b.h), big = Math.max(a.h, b.h);
+      if (big <= small * 2.5 && overlapY(a, b) >= small * 0.5 && b.x0 - a.x1 <= lineGap * big) uf.join(i, j);
+    }
+  }
+  let lines = groupsOf(g, uf).map(items => makeLine(items, pol));
+
+  // รวมแถวสระ/วรรณยุกต์ที่ตกเป็นบรรทัดแยก เข้ากับบรรทัดหลัก
+  lines.sort((a, b) => b.h - a.h);
+  const dead = new Set();
+  for (let i = lines.length - 1; i > 0; i--) {
+    const s = lines[i];
+    const covered = s.glyphs.reduce((n, c) => n + c.w, 0) / (s.x1 - s.x0);
+    const tiny = s.glyphs.length <= 2;   // เช่น สระบนที่ติดกับวรรณยุกต์ ซึ่งสูงกว่าจุดธรรมดา
+    if (!tiny && covered >= 0.55) continue;
+    let best = null, bestGap = Infinity;
+    for (let j = 0; j < i; j++) {
+      const L = lines[j], gap = -overlapY(s, L);
+      if (s.h < L.h * (tiny ? 0.85 : 0.6) && s.x0 >= L.x0 - 0.8 * L.h && s.x1 <= L.x1 + 0.8 * L.h && gap <= 0.3 * L.h && gap < bestGap) { best = L; bestGap = gap; }
+    }
+    if (best) { best.marks.push(...s.glyphs); dead.add(s); }
+  }
+  lines = lines.filter(l => !dead.has(l));
+
+  for (const m of set.marks) {
+    const cx = (m.x0 + m.x1) / 2, cy = (m.y0 + m.y1) / 2;
+    let best = null, bestD = Infinity;
+    for (const L of lines) {
+      if (cx < L.x0 - 0.8 * L.h || cx > L.x1 + 0.8 * L.h || cy < L.y0 - 0.6 * L.h || cy > L.y1 + 0.5 * L.h) continue;
+      const d = Math.abs(cy - (L.y0 + L.y1) / 2);
+      if (d < bestD) { best = L; bestD = d; }
+    }
+    if (best) best.marks.push(m);
+  }
+  for (const L of lines) Object.assign(L, bbox([...L.glyphs, ...L.marks]));
+  return lines;
+}
+
+// ถ้าสองขั้วสีได้บรรทัดซ้อนกัน เก็บอันที่มีตัวอักษรมากกว่า
+function resolvePolarity(lines) {
+  const kept = [];
+  const area = r => (r.x1 - r.x0) * (r.y1 - r.y0);
+  for (const L of [...lines].sort((a, b) => b.glyphs.length - a.glyphs.length || area(b) - area(a))) {
+    const clash = kept.some(K => K.pol !== L.pol && overlapX(K, L) > 0 && overlapY(K, L) > 0 &&
+      overlapX(K, L) * overlapY(K, L) > 0.4 * Math.min(area(K), area(L)));
+    if (!clash) kept.push(L);
+  }
+  return kept;
+}
+
+function splitWords(line, wordGap) {
+  const parts = [...line.glyphs, ...line.marks].sort((a, b) => a.x0 - b.x0);
+  const words = [];
+  let cur = [], right = -Infinity;
+  for (const c of parts) {
+    if (cur.length && c.x0 - right > wordGap * line.h) { words.push(cur); cur = []; }
+    cur.push(c); right = Math.max(right, c.x1);
+  }
+  if (cur.length) words.push(cur);
+  return words.map(items => ({ ...bbox(items), parts: items.length }));
+}
+
+function buildBlocks(lines, blockGap) {
+  const ls = [...lines].sort((a, b) => a.y0 - b.y0), uf = unionFind(ls.length);
+  for (let i = 0; i < ls.length; i++) for (let j = i + 1; j < ls.length; j++) {
+    const a = ls[i], b = ls[j];
+    if (a.pol !== b.pol) continue;
+    const small = Math.min(a.h, b.h), big = Math.max(a.h, b.h), gap = b.y0 - a.y1;
+    const minWidth = Math.min(a.x1 - a.x0, b.x1 - b.x0);
+    if (big <= small * 1.8 && gap <= blockGap * big && gap >= -0.5 * small && overlapX(a, b) >= 0.25 * minWidth) uf.join(i, j);
+  }
+  return groupsOf(ls, uf).map(items => ({ pol: items[0].pol, lines: items.sort((a, b) => a.y0 - b.y0), ...bbox(items) }));
+}
+
+// Recursive XY-cut: ให้ลำดับที่คงที่แน่นอน ทั้งหน้าคอมิกและหลายคอลัมน์
+function readingOrder(items, mode, rtl) {
+  if (items.length <= 1) return items;
+  const split = axis => {
+    const lo = axis + '0', hi = axis + '1';
+    const sorted = [...items].sort((a, b) => a[lo] - b[lo]);
+    const groups = [], gaps = [];
+    let end = -Infinity;
+    for (const it of sorted) {
+      if (!groups.length || it[lo] >= end) { if (groups.length) gaps.push(it[lo] - end); groups.push([]); }
+      groups[groups.length - 1].push(it); end = Math.max(end, it[hi]);
+    }
+    return { groups, gaps };
+  };
+  const recurse = groups => groups.flatMap(g => readingOrder(g, mode, rtl));
+  const cols = split('x');
+  if (rtl) cols.groups.reverse();
+  const rows = split('y');
+  if (mode === 'columns') {
+    if (cols.groups.length > 1) return recurse(cols.groups);
+    if (rows.groups.length > 1) {   // ตัดเฉพาะช่องว่างที่กว้างสุด แล้วลองแบ่งคอลัมน์ใหม่
+      const at = rows.gaps.indexOf(Math.max(...rows.gaps)) + 1;
+      return recurse([rows.groups.slice(0, at).flat(), rows.groups.slice(at).flat()]);
+    }
+  } else {
+    if (rows.groups.length > 1) return recurse(rows.groups);
+    if (cols.groups.length > 1) return recurse(cols.groups);
+  }
+  return [...items].sort((a, b) => a.y0 - b.y0 || (rtl ? b.x0 - a.x0 : a.x0 - b.x0));
+}
+
+// ============================================================
+// 2.5) เติมตัวอักษรที่ถูกวัตถุกว้างบัง (เกินที่เกลี่ยสีซ่อมได้)
+//   เก็บแม่แบบจากตัวอักษรที่ชัดในภาพเดียวกัน (ฟอนต์/ขนาดเดียวกัน) แล้วหาว่าแม่แบบไหน วางตรงไหน
+//   ตรงกับเศษตัวอักษรที่ยังมองเห็น "เฉพาะพิกเซลที่ไม่ถูกบัง" แล้วเติมส่วนที่ถูกบังด้วยแม่แบบนั้น
+//   ถ้าไม่มีเศษตัวอักษรให้ยืนยันเลย จะไม่เดาเติม
+// ============================================================
+function dilateJS(m, w, h, r) {
+  const t = new Uint8Array(w * h), o = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    let run = -1e9;
+    for (let x = 0; x < w; x++) { if (m[y * w + x]) run = x; if (x - run <= r) t[y * w + x] = 1; }
+    run = 1e9;
+    for (let x = w - 1; x >= 0; x--) { if (m[y * w + x]) run = x; if (run - x <= r) t[y * w + x] = 1; }
+  }
+  const run = new Int32Array(w).fill(-1e9);   // แนวตั้งสแกนทีละแถว (อ่านหน่วยความจำต่อเนื่อง เร็วกว่าไล่ทีละคอลัมน์)
+  for (let y = 0, i = 0; y < h; y++)
+    for (let x = 0; x < w; x++, i++) { if (t[i]) run[x] = y; if (y - run[x] <= r) o[i] = 1; }
+  run.fill(1e9);
+  for (let y = h - 1, i = w * h - 1; y >= 0; y--)
+    for (let x = w - 1; x >= 0; x--, i--) { if (t[i]) run[x] = y; if (run[x] - y <= r) o[i] = 1; }
+  return o;
+}
+
+function completeMissing(rgba, w, h, mask, o, maxH) {
+  const added = new Uint8Array(w * h), report = [];
+  const cc = connectedComponents(mask, w, h, 'color');
+  const cls = classify(cc.comps, o.minH, maxH);
+  const lines = buildLines(cls, 'color', maxH, o.lineGap).filter(l => l.glyphs.length >= 3);
+  if (!lines.length) return { added, report, cc };
+
+  // สีพื้นหลังโดยประมาณ (มัธยฐานรอบตัวอักษร) -> สิ่งที่ต่างจากพื้นมากและไม่ใช่ตัวอักษร = วัตถุที่บัง
+  const near2 = dilate(mask, w, h, 2), near1 = dilate(mask, w, h, 1), shist = [new Int32Array(256), new Int32Array(256), new Int32Array(256)];
+  let sn = 0;
+  for (const L of lines)
+    for (let y = Math.max(0, L.y0 - 4); y < Math.min(h, L.y1 + 4); y++)
+      for (let x = Math.max(0, L.x0 - 4); x < Math.min(w, L.x1 + 4); x++) {
+        const i = y * w + x;
+        if (!near2[i]) { shist[0][rgba[i * 4]]++; shist[1][rgba[i * 4 + 1]]++; shist[2][rgba[i * 4 + 2]]++; sn++; }
+      }
+  const bg = shist.map(hh => sn ? medHist(hh, sn) : 0), BG_T2 = 70 * 70;
+  const { occ, core } = occCore(rgba, mask, near1, w * h, bg, BG_T2);
+
+  // คลังแม่แบบ: ตัวอักษรที่ไม่โดนบังเลย
+  const lib = [], info = new Map();
+  for (const L of lines) {
+    const H = quantile(L.glyphs.map(g => g.h), 0.5);
+    const norm = L.glyphs.filter(g => g.h >= H * 0.85 && g.h <= H * 1.15);
+    const base = Math.round(quantile(norm.map(g => g.y1), 0.5));
+    info.set(L, { H, base });
+    const wMed = quantile(norm.map(g => g.w), 0.5);
+    for (const g of norm) {
+      if (g.w > 1.6 * wMed) continue;   // ตัวอักษรที่ติดกันเป็นก้อน ใช้เป็นแม่แบบไม่ได้
+      let bad = 0, ink = 0;
+      const bits = new Uint8Array(g.w * g.h);
+      for (let y = g.y0; y < g.y1; y++) for (let x = g.x0; x < g.x1; x++) {
+        const i = y * w + x, b = cc.labels[i] === g.id ? 1 : 0;
+        bits[(y - g.y0) * g.w + x - g.x0] = b; ink += b; bad += core[i];
+      }
+      if (g.w >= 0.2 * H && bad <= 0.1 * g.w * g.h && ink > 20 && lib.length < 80) lib.push({ w: g.w, h: g.h, bits, ink, dy: g.y1 - base });
+    }
+  }
+  if (!lib.length) return { added, report, cc };
+
+  const zs = zScanOpen(mask, added, occ, core, w * h);
+  try {
+  for (const L of lines) {
+    const { H, base } = info.get(L), top = base - Math.round(H);
+    const xa = Math.max(0, Math.floor(L.x0 - H)), xb = Math.min(w, Math.ceil(L.x1 + 1.6 * H));
+    const hit = new Uint8Array(w);
+    for (let x = xa; x < xb; x++) {
+      let n = 0;
+      for (let y = Math.max(0, top); y < Math.min(h, base); y++) n += core[y * w + x];
+      hit[x] = n >= 0.4 * H ? 1 : 0;
+    }
+    const spans = [];
+    for (let x = xa; x < xb; x++) {
+      if (!hit[x]) continue;
+      let e = x + 1, last = x;
+      while (e < xb && e - last <= 3) { if (hit[e]) last = e; e++; }
+      if (last + 1 - x >= 0.3 * H) spans.push([x, last + 1]);
+      x = last;
+    }
+    const cands = lib.filter(t => Math.abs(t.h - H) <= 0.12 * H);
+    // ระยะห่างระหว่างตัวอักษรปกติ ใช้ล็อกตำแหน่งแม่แบบให้ชิดตัวข้างเคียง ไม่ให้เศษเล็กๆ ถูกจับคู่กับตัวผอม (เช่น I)
+    const gs = L.glyphs.filter(g => g.w >= 0.2 * H).sort((p, q) => p.x0 - q.x0), gaps = [];
+    for (let i = 1; i < gs.length; i++) { const g = gs[i].x0 - gs[i - 1].x1; if (g >= 0 && g < 0.5 * H) gaps.push(g); }
+    const sp = gaps.length ? quantile(gaps, 0.3) : 0.08 * H, tol = Math.max(3, 0.12 * H), acc = [];
+    for (const [a, b] of spans) {
+      for (let pass = 0; pass < 3; pass++) {
+        let best = null;
+        const ties = [], mid = (a + b) / 2;
+        let left = -Infinity, right = Infinity;
+        for (const g of gs) { if (g.x1 <= mid) left = Math.max(left, g.x1); if (g.x0 >= mid) right = Math.min(right, g.x0); }
+        for (const g of acc) left = Math.max(left, g.x1);   // ตัวที่เติมไปแล้ว ถือเป็นตัวข้างเคียงทางซ้าย
+        if (left > b - 0.15 * H) break;
+        for (const t of cands) {
+          const ov = Math.max(6, Math.round(t.w * 0.25));
+          const recs = scanTemplate(zs, mask, added, occ, core, t, w, h, Math.max(0, a - t.w + ov), Math.min(w - t.w, b - ov), base, left, right, sp, tol);
+          for (const r of recs) {
+            ties.push({ score: r.score, ink: t.ink });
+            if (!best || r.score > best.score) best = { score: r.score, t, ox: r.ox, oy: r.oy, iou: r.iou, fill: r.fill };
+          }
+        }
+        if (!best) break;
+        const { t, ox, oy } = best;
+        for (let ty = 0; ty < t.h; ty++) for (let tx = 0; tx < t.w; tx++) {
+          const i = (oy + ty) * w + ox + tx;
+          if (t.bits[ty * t.w + tx] && occ[i] && !mask[i]) added[i] = 1;
+        }
+        zScanSync(zs, added);
+        acc.push({ x0: ox, x1: ox + t.w });
+        // ถ้ามีแม่แบบหน้าตาต่างกัน (ปริมาณหมึกต่างเกิน 8%) ได้คะแนนใกล้เคียงกัน แปลว่าเศษที่เห็นแยกตัวอักษรไม่ออก
+        const unsure = ties.some(c => c.score >= 0.9 * best.score && Math.abs(c.ink - t.ink) > 0.08 * t.ink);
+        report.push({ x: ox, y: oy, w: t.w, h: t.h, iou: Math.round(best.iou * 100), fill: best.fill, unsure });
+      }
+    }
+  }
+  } finally { zScanClose(zs); }
+  return { added, report, cc };
+}
+
+// ตรวจก้อนที่ "กู้" เพิ่มว่าเป็นตัวอักษรจริงไหม (กันเศษหนวด/เงา/แถบสีที่บังเอิญสูงเท่าบรรทัด)
+//   1) ต้องสว่างกว่า (หรือเข้มกว่า สำหรับตัวเข้ม) พื้นที่ล้อมรอบก้อนนั้นๆ ตรงๆ (วงแหวน 5px ไม่นับตัวอักษรเดิม)
+//      เทียบกับพื้นรอบตัวเอง ไม่ใช่พื้นทั้งแถบ จึงยังกู้ตัวที่จางใต้เงามืดได้
+//   2) ตัวอักษรที่หายไปต้องอยู่ในช่องว่าง ไม่ใช่ซ้อนบนตัวอักษรที่เจอแล้ว
+function ringContrast(gray, w, mask, labels, sw, sh, ox, oy, c, sign) {
+  const R = 5, ring = new Int32Array(256);
+  let t = 0, n = 0, rn = 0;
+  for (let y = Math.max(0, c.y0 - R); y < Math.min(sh, c.y1 + R); y++)
+    for (let x = Math.max(0, c.x0 - R); x < Math.min(sw, c.x1 + R); x++) {
+      const gi = (y + oy) * w + x + ox;
+      if (labels[y * sw + x] === c.id) { t += gray[gi]; n++; } else if (!mask[gi]) { ring[gray[gi]]++; rn++; }
+    }
+  if (!n || rn < 20) return Infinity;   // ไม่มีพื้นให้เทียบ ไม่ตัดทิ้ง
+  return sign * (t / n - medHist(ring, rn));
+}
+const MIN_INK_CONTRAST = 8;
+function overlapsGlyph(x0, x1, glyphs) {   // x0,x1 เป็นพิกัดเดียวกับ glyphs
+  const w = x1 - x0;
+  return glyphs.some(g => Math.min(x1, g.x1) - Math.max(x0, g.x0) > 0.4 * w);
+}
+
+// กู้ตัวอักษรที่จางลงใต้เงา/หมอก: ใช้เกณฑ์ไวขึ้นเฉพาะแถบรอบบรรทัดที่เจอแล้ว แล้วต่อตัวอักษรขนาดเท่ากันออกไปทางซ้าย/ขวา
+function extendFaded(gray, w, h, mask, effPol, o, maxH, cache, key) {
+  const cc = cache[key] || connectedComponents(mask, w, h, effPol), cls = classify(cc.comps, o.minH, maxH);
+  const lines = buildLines(cls, effPol, maxH, o.lineGap).filter(l => l.glyphs.length >= 4);
+  let added = 0;
+  for (const L of lines) {
+    const H = quantile(L.glyphs.map(g => g.h), 0.5), ext = Math.round(6 * H);
+    const bx0 = Math.max(0, L.x0 - ext), bx1 = Math.min(w, L.x1 + ext);
+    const by0 = Math.max(0, Math.floor(L.y0 - 0.15 * H)), by1 = Math.min(h, Math.ceil(L.y1 + 0.15 * H));
+    const sw = bx1 - bx0, sh = by1 - by0, sub = new Uint8Array(sw * sh);
+    for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) sub[y * sw + x] = gray[(y + by0) * w + x + bx0];
+    const m = adaptiveMasks(sub, sw, sh, Math.round(H * 1.5) | 1, 0.1, 5, effPol)[effPol];
+    const sc = connectedComponents(m, sw, sh, effPol);
+    const mt = quantile(L.glyphs.map(g => g.y0), 0.5) - by0, mb = quantile(L.glyphs.map(g => g.y1), 0.5) - by0;   // ต้องเรียงแนวเดียวกับบรรทัด
+    const cands = sc.comps.filter(c => Math.abs(c.y0 - mt) <= 0.12 * H && Math.abs(c.y1 - mb) <= 0.12 * H && c.h >= 0.7 * H && c.h <= 1.3 * H && c.w <= 1.3 * H && c.w >= 0.1 * H && c.area / (c.w * c.h) > 0.15);
+    const take = c => { for (let y = c.y0; y < c.y1; y++) for (let x = c.x0; x < c.x1; x++) if (sc.labels[y * sw + x] === c.id) { mask[(y + by0) * w + x + bx0] = 1; added++; } };
+    const sign = effPol === 'light' ? 1 : -1;
+    const good = cands.filter(c => ringContrast(gray, w, mask, sc.labels, sw, sh, bx0, by0, c, sign) >= MIN_INK_CONTRAST && !overlapsGlyph(c.x0 + bx0, c.x1 + bx0, L.glyphs));
+    let left = L.x0 - bx0, right = L.x1 - bx0;
+    for (const c of [...good].sort((a, b) => b.x1 - a.x1))
+      if (c.x1 <= left + 0.5 * c.w && left - c.x1 <= 0.5 * H) { take(c); left = Math.min(left, c.x0); }
+    for (const c of [...good].sort((a, b) => a.x0 - b.x0))
+      if (c.x0 >= right - 0.5 * c.w && c.x0 - right <= 0.5 * H) { take(c); right = Math.max(right, c.x1); }
+    added += recoverFadedBand(gray, w, h, mask, effPol, L, H, bx0, bx1, left + bx0, right + bx0);
+  }
+  cache[key] = added ? null : cc;   // mask ไม่เปลี่ยนก็ใช้ผลแยกก้อนซ้ำได้
+  return added;
+}
+
+
+// กู้ตัวอักษรที่จางมากใต้เงา/หมอก (ตัวอักษรสว่างอ่อนกว่าพื้นเพียงเล็กน้อย จนเกณฑ์สีและ Sauvola จับไม่ได้)
+//   ประมาณพื้นหลังของแถบบรรทัดจากแถวเหนือและใต้บรรทัด (ข้ามพิกเซลที่เป็นตัวอักษรอยู่แล้ว) แล้วดูว่าสว่าง/เข้มกว่าพื้นเท่าไร
+//   เกณฑ์ตัดสินปรับตามสัญญาณรบกวนของพื้นในแถบนั้น และรับเฉพาะก้อนที่หน้าตาเหมือนตัวอักษร (สูงเท่าบรรทัด เรียงแนวเดียวกัน)
+//   ก้อนที่ซ้อนกับตัวอักษรที่เจอแล้วเกินครึ่งจะไม่แตะ จึงไม่กระทบตัวอักษรที่ชัดอยู่แล้ว
+function recoverFadedBand(gray, w, h, mask, effPol, L, H, from, to, x0, x1) {
+  const top = Math.round(quantile(L.glyphs.map(g => g.y0), 0.5)), bot = Math.round(quantile(L.glyphs.map(g => g.y1), 0.5));
+  const Hc = bot - top;
+  if (Hc < 6) return 0;
+  // ใช้กับบรรทัดที่เป็นข้อความจริงเท่านั้น (ตัวอักษรหลายตัว เรียงแนวบน/ล่างเดียวกัน) ลายเส้น/พื้นผิวที่บังเอิญเป็นบรรทัดจะไม่ถูกกู้เพิ่ม
+  if (L.glyphs.length < 5 || L.marks.length > L.glyphs.length) return 0;
+  const tol = 0.12 * Hc;
+  if (L.glyphs.filter(g => Math.abs(g.y0 - top) <= tol || Math.abs(g.y1 - bot) <= tol).length < 0.8 * L.glyphs.length) return 0;
+  const sign = effPol === 'light' ? 1 : -1;
+  const margin = Math.max(2, Math.round(0.25 * H));   // เผื่อวงเล็บ/เครื่องหมายที่สูงกว่าตัวพิมพ์ใหญ่
+  const gapA = Math.max(2, Math.round(0.08 * Hc)), span = Math.max(4, Math.round(0.15 * Hc));
+  const xa = Math.max(0, from), xb = Math.min(w, to), sw = xb - xa;
+  const ya = Math.max(0, top - margin), yb = Math.min(h, bot + margin), sh = yb - ya;
+  if (sw < 8 || sh < 4) return 0;
+
+  // พื้นหลังต่อคอลัมน์: มัธยฐานของแถวเหนือ/ใต้บรรทัดที่ไม่ใช่ตัวอักษร
+  const up = new Float32Array(sw).fill(NaN), dn = new Float32Array(sw).fill(NaN), tmp = [], devs = new Int32Array(256);
+  let devN = 0;
+  const sample = (x, y0, y1) => {
+    tmp.length = 0;
+    for (let y = Math.max(0, y0); y < Math.min(h, y1); y++) { const i = y * w + x; if (!mask[i]) tmp.push(gray[i]); }
+    if (tmp.length < 2) return NaN;
+    for (let a = 1; a < tmp.length; a++) { const v = tmp[a]; let b = a - 1; while (b >= 0 && tmp[b] > v) { tmp[b + 1] = tmp[b]; b--; } tmp[b + 1] = v; }
+    const m = tmp[tmp.length >> 1];
+    for (const v of tmp) { devs[Math.abs(v - m)]++; devN++; }
+    return m;
+  };
+  for (let x = 0; x < sw; x++) {
+    up[x] = sample(xa + x, top - gapA - span, top - gapA);
+    dn[x] = sample(xa + x, bot + gapA, bot + gapA + span);
+  }
+  let lastGood = NaN;   // ช่องที่ไม่มีค่า ใช้ค่าจากคอลัมน์ใกล้เคียง
+  for (let x = 0; x < sw; x++) { if (!isNaN(up[x]) || !isNaN(dn[x])) lastGood = x; else if (!isNaN(lastGood)) { up[x] = up[lastGood]; dn[x] = dn[lastGood]; } }
+  lastGood = NaN;
+  for (let x = sw - 1; x >= 0; x--) { if (!isNaN(up[x]) || !isNaN(dn[x])) lastGood = x; else if (!isNaN(lastGood)) { up[x] = up[lastGood]; dn[x] = dn[lastGood]; } }
+
+  if (devN < 50) return 0;
+  const T = Math.max(10, 3 * 1.4826 * medHist(devs, devN));
+  const wm = fadedMask(gray, w, up, dn, sw, sh, xa, ya, top, bot, sign, T);
+  const sc = connectedComponents(wm, sw, sh, effPol);
+  const mt = top - ya, mb = bot - ya;
+  const cands = sc.comps.filter(c => Math.abs(c.y0 - mt) <= 0.2 * Hc && Math.abs(c.y1 - mb) <= 0.2 * Hc && c.h >= 0.7 * Hc && c.h <= 1.35 * Hc &&
+    c.w <= 1.3 * Hc && c.w >= 0.1 * Hc && c.area / (c.w * c.h) > 0.15 && c.area / c.h >= 0.1 * Hc);
+  if (!cands.length) return 0;
+  // ก้อนที่ซ้อนกับตัวอักษรที่เจอแล้วเกินครึ่ง = ตัวอักษรชัดอยู่แล้ว ไม่ต้องกู้ (แต่ยังใช้เป็นตัวต่อโซ่ได้)
+  for (const c of cands) {
+    let ov = 0;
+    for (let y = c.y0; y < c.y1; y++) for (let x = c.x0; x < c.x1; x++) if (sc.labels[y * sw + x] === c.id && mask[(y + ya) * w + x + xa]) ov++;
+    c.fresh = ov <= 0.5 * c.area;
+    // ก้อนที่ไม่สว่างกว่าพื้นรอบตัวเอง หรือซ้อนบนตัวอักษรเดิม ไม่ใช่ตัวอักษรที่หายไป
+    if (ringContrast(gray, w, mask, sc.labels, sw, sh, xa, ya, c, sign) < MIN_INK_CONTRAST || overlapsGlyph(c.x0 + xa, c.x1 + xa, L.glyphs)) c.bad = true;   // ไม่ใช้ต่อโซ่ด้วย เพื่อไม่ให้เศษขยะพาก้อนถัดไปติดมา
+  }
+  const live = cands.filter(c => !c.bad);
+  let added = 0;
+  const take = c => { if (!c.fresh) return; for (let y = c.y0; y < c.y1; y++) for (let x = c.x0; x < c.x1; x++) if (sc.labels[y * sw + x] === c.id && !mask[(y + ya) * w + x + xa]) { mask[(y + ya) * w + x + xa] = 1; added++; } };
+  let left = x0 - xa, right = x1 - xa;
+  const inside = new Set();
+  for (const c of live) if (c.x0 >= left && c.x1 <= right) { take(c); inside.add(c); }   // ซ่อมตัวที่หายกลางบรรทัด
+  const rest = live.filter(c => !inside.has(c));
+  for (const c of [...rest].sort((a, b) => b.x1 - a.x1))
+    if (c.x1 <= left + 0.5 * c.w && left - c.x1 <= 0.5 * Hc) { take(c); left = Math.min(left, c.x0); }
+  for (const c of [...rest].sort((a, b) => a.x0 - b.x0))
+    if (c.x0 >= right - 0.5 * c.w && c.x0 - right <= 0.5 * Hc) { take(c); right = Math.max(right, c.x1); }
+  return added;
+}
+
+// โหมดรวม: สแกนตัวขาว (ตามสีที่เลือก) ตัวดำ และตัวอักษรขนาดใหญ่ (เช่น เสียงตะโกนสีแดงเข้มในบอลลูน) พร้อมกัน
+function bothOptions(o) {
+  return {
+    color: { ...o, polarity: 'color' },
+    dark: { ...o, polarity: 'dark' },
+    // รอบที่ 3: ตัวใหญ่มาก เพดานความสูงสูงขึ้น และหน้าต่างตัดสีกว้างขึ้น (หน้าต่างเล็กเห็นแต่ขอบของเส้นหนาๆ ไม่เห็นเนื้อตัวอักษร)
+    // ไม่ต้องกู้ตัวจางต่อ เพราะตัวใหญ่ไม่จางหายใต้เงา และขั้นตอนนี้เป็นขั้นที่ช้าที่สุดรองจากสแกนหลัก
+    big: { ...o, polarity: 'dark', winDiv: 8, maxH: Math.max(o.maxH, 25), minH: Math.max(o.minH, 30), faded: false }
+  };
+}
+function analyzeBoth(rgba, w, h, o) {
+  const p = bothOptions(o), gray = toGray(rgba, w * h);
+  return combineBoth(analyze(rgba, w, h, { ...p.color, gray }), analyze(rgba, w, h, { ...p.dark, gray }), analyze(rgba, w, h, { ...p.big, gray }), o);
+}
+// รวมผลสแกน 3 รอบ (ตัวขาวตามสีที่เลือก / ตัวดำ / ตัวใหญ่มาก) เป็นชุดเดียว
+function combineBoth(a, d, g, o) {
+  let lines = resolvePolarity([...a.blocks, ...d.blocks].flatMap(b => b.lines));
+  // เศษที่เล็กกว่าข้อความจริงมาก (เช่น จุดเล็กๆ ในภาพ) ตัดทิ้ง
+  const real = lines.filter(l => l.glyphs.length >= 8);
+  if (real.length) {
+    const big = Math.max(...real.map(l => l.h));
+    // ผ่านสแกนตัวดำบนภาพทั้งหน้า มักได้เศษเงา/ลายเส้น จึงให้ตัวดำต้องมีตัวอักษรอย่างน้อย 5 ตัวเมื่อหน้านี้มีข้อความจริงอยู่แล้ว
+    lines = lines.filter(l => l.h >= 0.5 * big && (l.pol !== 'dark' || l.glyphs.length >= 5));
+  }
+  // ตัวใหญ่: รับเฉพาะบรรทัดที่ไม่ทับกับบรรทัดที่เจอแล้ว และมีตัวอักษรอย่างน้อย 4 ตัว
+  let huge = g.blocks.flatMap(b => b.lines).map(l => Object.assign(l, { pol: 'dark:big' }));
+  huge = huge.filter(l => !lines.some(K => overlapX(K, l) > 0 && overlapY(K, l) > 0));
+  const bigLines = huge.filter(l => l.glyphs.length >= 4 && l.h >= 40);
+  // จุดของเครื่องหมาย ! และเศษที่ตกอยู่ในกรอบของบรรทัดใหญ่ ให้เป็นส่วนของบรรทัดนั้น
+  for (const s of huge) {
+    if (bigLines.includes(s)) continue;
+    const host = bigLines.find(L => s.h < 0.5 * L.h && s.x0 >= L.x0 - 0.1 * L.h && s.x1 <= L.x1 + 0.1 * L.h && s.y0 >= L.y0 - 0.1 * L.h && s.y1 <= L.y1 + 0.1 * L.h);
+    if (host) host.marks.push(...s.glyphs, ...s.marks);
+  }
+  lines = [...lines, ...bigLines];
+  const blocks = readingOrder(buildBlocks(lines, o.blockGap), o.order, o.rtl);
+  for (const b of blocks) { b.text = ''; b.confidence = null; }
+  return { ...a, layers: { ...a.layers, ...d.layers, 'dark:big': g.layers.dark }, blocks, repairedPixels: a.repairedPixels + d.repairedPixels, noise: a.noise + d.noise, extended: a.extended + d.extended + g.extended, phantoms: [...a.phantoms, ...d.phantoms, ...g.phantoms] };
+}
+
+// ตรวจว่า "บรรทัด" ที่เจอเป็นตัวหนังสือจริงไหม ลายเส้น/เงา/เส้นผม/ลายพื้นผิวมักผ่านเกณฑ์สีและขนาด แต่หน้าตาไม่เหมือนตัวอักษร
+// ตัวหนังสือจริง: ก้อนไม่บางเป็นเส้น ความสูงสม่ำเสมอ มีเศษน้อย รูปทรงไม่ตันหรือโปร่งผิดปกติ และเด่นจากพื้นรอบๆ ชัดเจน
+// ตัดทิ้งเมื่อไม่ผ่านตั้งแต่ 2 ข้อขึ้นไป (ข้อเดียวไม่ตัด เช่น ภาษาไทยมีวรรณยุกต์ทำให้ความสูงไม่เท่ากันได้) หรือเมื่อแทบไม่เด่นจากพื้นเลย
+function validateLines(lines, layers, gray, w, h, minInk) {
+  const kept = [], dropped = [];
+  const med = a => a.length ? [...a].sort((p, q) => p - q)[a.length >> 1] : 0;
+  for (const L of lines) {
+    const gl = L.glyphs;
+    if (gl.length < 3) { kept.push(L); continue; }   // บรรทัดสั้นมากตัดสินจากรูปทรงไม่ได้ ปล่อยให้ตัวกรองรบกวนเดิมจัดการ
+    const why = [];
+    if (med(gl.map(g => g.w / g.h)) < 0.2) why.push('เส้นบางแนวตั้ง');
+    const hs = gl.map(g => g.h), mean = hs.reduce((a, v) => a + v, 0) / hs.length;
+    if (Math.sqrt(hs.reduce((a, v) => a + (v - mean) ** 2, 0) / hs.length) / mean > 0.45) why.push('ความสูงไม่สม่ำเสมอ');
+    if (L.marks.length > 1.5 * gl.length) why.push('เศษเล็กมากเกินไป');
+    const fill = med(gl.map(g => g.area / (g.w * g.h)));
+    if (fill < 0.15 || fill > 0.92) why.push('รูปทรงผิดปกติ');
+    const mt = med(gl.map(g => g.y0)), mb = med(gl.map(g => g.y1));
+    if (gl.filter(g => Math.abs(g.y0 - mt) <= 0.2 * L.h || Math.abs(g.y1 - mb) <= 0.2 * L.h).length < 0.5 * gl.length) why.push('ไม่เรียงแนวเดียวกัน');
+
+    // คอนทราสต์: ค่าเฉลี่ยความสว่างของก้อน เทียบกับมัธยฐานของพื้นรอบก้อน (วงแหวน 5px ไม่นับพิกเซลที่เป็นตัวอักษร) สุ่มวัดไม่เกิน 12 ก้อนต่อบรรทัด
+    const layer = layers[L.pol], cons = [], step = Math.max(1, Math.floor(gl.length / 12));
+    for (let k = 0; k < gl.length; k += step) {
+      const g = gl[k], ring = new Int32Array(256);
+      let s = 0, n = 0, rn = 0;
+      for (let y = Math.max(0, g.y0 - 5); y < Math.min(h, g.y1 + 5); y++)
+        for (let x = Math.max(0, g.x0 - 5); x < Math.min(w, g.x1 + 5); x++) {
+          const i = y * w + x;
+          if (layer.labels[i] === g.id) { s += gray[i]; n++; } else if (!layer.mask[i]) { ring[gray[i]]++; rn++; }
+        }
+      if (n && rn >= 20) cons.push(Math.abs(s / n - medHist(ring, rn)));
+    }
+    const contrast = cons.length ? med(cons) : Infinity;
+    if (contrast < minInk) why.push('คอนทราสต์ต่ำ');
+    if (why.length >= 2 || contrast < 12) dropped.push({ box: [L.x0, L.y0, L.x1, L.y1], why, contrast: Math.round(contrast) });
+    else kept.push(L);
+  }
+  return { kept, dropped };
+}
+
+function analyze(rgba, w, h, o) {
+  if (o.polarity === 'both') return analyzeBoth(rgba, w, h, o);
+  const gray = o.gray || toGray(rgba, w * h);   // แชร์ภาพเทาข้ามรอบสแกนได้
+  const maxH = Math.max(o.minH * 3, Math.round(w * o.maxH / 100));
+  let pols, masks, fixed = null, darkT = null, completed = null, fills = [];
+  const cache = {};   // ผลแยกก้อน (connected components) ของ mask แต่ละขั้ว ใช้ซ้ำเมื่อ mask ยังไม่ถูกแก้
+  if (o.polarity === 'color') {
+    pols = ['color'];
+    // การซ่อมจะลบสิ่งที่เข้มและบาง จึงใช้ได้เฉพาะเมื่อตัวอักษรสว่างกว่าเส้นชัดเจน
+    const [r, g, b] = o.textColor, textLuma = (r * 299 + g * 587 + b * 114) / 1000;
+    let source = rgba;
+    if (o.repair) {
+      darkT = (o.autoDark ? autoDarkThreshold(rgba, gray, w, h, o.textColor, o.tol, o.minH, maxH) : null) ?? o.darkT;
+      if (textLuma >= darkT + 60) { fixed = inpaintDarkLines(rgba, w, h, { ...o, darkT }, gray); source = fixed.rgba; }
+    }
+    masks = { color: colorMask(source, w * h, o.textColor, o.tol) };
+    if (o.complete) {
+      const r = completeMissing(source, w, h, masks.color, o, maxH);
+      const any = orMask(masks.color, r.added);
+      completed = r.added; fills = r.report;
+      if (!any) cache.color = r.cc;
+    }
+  } else {
+    const win = Math.max(25, Math.round(w / (o.winDiv || 24))) | 1;
+    masks = adaptiveMasks(gray, w, h, win, o.k, 12, o.polarity === 'auto' ? undefined : o.polarity);
+    pols = o.polarity === 'auto' ? ['dark', 'light'] : [o.polarity];
+  }
+  let extended = 0;
+  if (o.faded) pols.forEach(pol => { const eff = pol === 'color' ? (((o.textColor[0] * 299 + o.textColor[1] * 587 + o.textColor[2] * 114) / 1000) > 128 ? 'light' : 'dark') : pol; extended += extendFaded(gray, w, h, masks[pol], eff, o, maxH, cache, pol); });
+  const layers = {};
+  let repairedPixels = 0;
+  const sets = pols.map(pol => {
+    const mask = masks[pol];
+    let repaired = null;
+    if (fixed || completed) {   // พิกเซลตัวอักษรที่ได้คืนจากการซ่อม/เติม
+      const rp = repairedMask(mask, fixed && fixed.changed, completed, w * h);
+      repaired = rp.out; repairedPixels += rp.count;
+    }
+    const cc = cache[pol] || connectedComponents(mask, w, h, pol);
+    layers[pol] = { mask, repaired, labels: cc.labels, count: cc.comps.length };
+    return classify(cc.comps, o.minH, maxH);
+  });
+  dropHoles(sets);
+  let lines = sets.flatMap((s, i) => buildLines(s, pols[i], maxH, o.lineGap))
+    .filter(l => l.glyphs.length + l.marks.length >= o.minParts);
+  lines = resolvePolarity(lines);
+  let phantoms = [];
+  if (o.validate !== false) { const v = validateLines(lines, layers, gray, w, h, o.minInk ?? 40); lines = v.kept; phantoms = v.dropped; }
+  // กรองสิ่งรบกวน: ขอบกรอบ/เส้นโค้ง/เศษวัตถุ มักได้บรรทัดที่มีตัวอักษรไม่เกิน 2 ตัว ขณะที่ข้อความจริงมีหลายตัว
+  let noise = 0;
+  if (o.denoise && Math.max(0, ...lines.map(l => l.glyphs.length)) >= 8) {
+    const n0 = lines.length;
+    // ข้อความจริง: ตัวอักษร >= 3, ความสูงสม่ำเสมอ, เศษ (จุด/สระ) ไม่มากกว่าตัวอักษรเกินไป ส่วนลายเส้น/ภาพวาดมักไม่เป็นแบบนี้
+    const cv = a => { const m = a.reduce((s, v) => s + v, 0) / a.length; return Math.sqrt(a.reduce((s, v) => s + (v - m) ** 2, 0) / a.length) / m; };
+    lines = lines.filter(l => l.glyphs.length >= 3 && l.marks.length <= 1.2 * l.glyphs.length && cv(l.glyphs.map(g => g.h)) <= 0.35);
+    noise = n0 - lines.length;
+  }
+  const blocks = readingOrder(buildBlocks(lines, o.blockGap), o.order, o.rtl);
+  for (const b of blocks) {
+    for (const l of b.lines) l.words = splitWords(l, o.wordGap);
+    b.text = ''; b.confidence = null;
+  }
+  return { gray, w, h, layers, blocks, repairedPixels, fills, noise, extended, phantoms, darkT: fixed ? darkT : null };
+}
+
+// ============================================================
+// 3) ภาพตัดรายกล่องสำหรับ OCR: พื้นขาว ตัวดำ ไม่มีกรอบบอลลูนหรือเส้นที่ลบ
+// ============================================================
+function renderBlock(res, block) {
+  const { gray, w, h } = res, layer = res.layers[block.pol];
+  const lineH = quantile(block.lines.map(l => l.h), 0.5), pad = 3;
+  const x0 = Math.max(0, block.x0 - pad), y0 = Math.max(0, block.y0 - pad);
+  const bw = Math.min(w, block.x1 + pad) - x0, bh = Math.min(h, block.y1 + pad) - y0;
+  const ids = new Uint8Array(layer.count + 1);
+  for (const l of block.lines) for (const c of [...l.glyphs, ...l.marks]) ids[c.id] = 1;
+  const keep = new Uint8Array(bw * bh);
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+    if (!ids[layer.labels[(y + y0) * w + x + x0]]) continue;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {   // ขยาย 1px เก็บขอบนุ่ม
+      const nx = x + dx, ny = y + dy;
+      if (nx >= 0 && ny >= 0 && nx < bw && ny < bh) keep[ny * bw + nx] = 1;
+    }
+  }
+  const val = (x, y) => { const v = gray[(y + y0) * w + x + x0]; return block.pol.startsWith('dark') ? v : 255 - v; };
+  let ink = 0, nInk = 0, bg = 0, nBg = 0;
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+    if (!keep[y * bw + x]) { bg += val(x, y); nBg++; }
+    else if (layer.mask[(y + y0) * w + x + x0]) { ink += val(x, y); nInk++; }
+  }
+  const lo = nInk ? ink / nInk : 0, hi = Math.max(lo + 30, nBg ? bg / nBg : 255);
+  const src = document.createElement('canvas'); src.width = bw; src.height = bh;
+  const sctx = src.getContext('2d'), img = sctx.createImageData(bw, bh);
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+    const i = y * bw + x, gi = (y + y0) * w + x + x0;
+    let v = 255;
+    if (block.pol === 'color') { if (layer.mask[gi] && ids[layer.labels[gi]]) v = 0; }
+    else if (keep[i]) v = (val(x, y) - lo) / (hi - lo) * 255;
+    img.data.set([v, v, v, 255], i * 4);
+  }
+  sctx.putImageData(img, 0, 0);
+  const scale = Math.min(4, Math.max(0.5, 40 / lineH)), border = 20;
+  const out = document.createElement('canvas');
+  out.width = Math.round(bw * scale) + border * 2; out.height = Math.round(bh * scale) + border * 2;
+  const octx = out.getContext('2d');
+  octx.fillStyle = '#fff'; octx.fillRect(0, 0, out.width, out.height);
+  octx.imageSmoothingQuality = 'high';
+  octx.drawImage(src, border, border, out.width - border * 2, out.height - border * 2);
+  return out;
+}
+
+
+// ============================================================
+// 0) Zig/WASM kernels: ฟังก์ชันคำนวณพิกเซลที่หนักที่สุดเขียนด้วย Zig (zcore.zig) คอมไพล์เป็น WebAssembly
+//    ผลลัพธ์เหมือนโค้ด JS เดิมทุกบิต ถ้าโหลด WASM ไม่ได้หรือหน่วยความจำไม่พอ จะถอยกลับไปใช้ JS เดิม (*JS) อัตโนมัติ
+// ============================================================
+let Z = null;   // exports ของ zcore.wasm (null = ใช้ JS สำรอง)
+const zBytes = a => new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+const zView = (p, n) => new Uint8Array(Z.memory.buffer, p, n);   // สร้าง view ใหม่ทุกครั้ง เพราะ memory.grow ทำให้ view เก่าใช้ไม่ได้
+function zalloc(n) { const p = Z.alloc(n); if (!p) throw new Error('wasm out of memory'); return p; }
+function zIn(a) { const p = zalloc(a.byteLength); zView(p, a.byteLength).set(zBytes(a)); return p; }
+function zrun(fast, slow) {
+  if (!Z) return slow();
+  const m = Z.mark();
+  try { return fast(); } catch (e) { return slow(); } finally { Z.release(m); }
+}
+
+function toGray(rgba, n) {
+  return zrun(() => { const pi = zIn(rgba), po = zalloc(n); Z.gray(pi, po, n); return zView(po, n).slice(); }, () => toGrayJS(rgba, n));
+}
+function adaptiveMasks(gray, w, h, win, k, MIN_CONTRAST = 12, want) {
+  const wantD = want !== 'light', wantL = want !== 'dark', n = w * h;
+  return zrun(() => {
+    const pg = zIn(gray), pd = wantD ? zalloc(n) : 0, pl = wantL ? zalloc(n) : 0;
+    Z.adaptive(pg, w, h, win, k, MIN_CONTRAST, wantD ? 1 : 0, wantL ? 1 : 0, pd, pl);
+    return { dark: wantD ? zView(pd, n).slice() : null, light: wantL ? zView(pl, n).slice() : null };
+  }, () => adaptiveMasksJS(gray, w, h, win, k, MIN_CONTRAST, want));
+}
+function colorMask(rgba, n, [r, g, b], tol) {
+  return zrun(() => { const pi = zIn(rgba), po = zalloc(n); Z.colorMask(pi, po, n, r, g, b, tol * tol); return zView(po, n).slice(); }, () => colorMaskJS(rgba, n, [r, g, b], tol));
+}
+function connectedComponents(mask, w, h, pol) {
+  return zrun(() => {
+    const n = w * h, pm = zIn(mask), pl = zalloc(n * 4);
+    const cnt = Z.ccl1(pm, w, h, pl), ps = zalloc(Math.max(1, cnt) * 20);
+    Z.ccl2(pl, w, h, ps);
+    const labels = new Int32Array(n);
+    labels.set(new Int32Array(Z.memory.buffer, pl, n));
+    const st = new Int32Array(Z.memory.buffer, ps, cnt * 5), comps = new Array(cnt);
+    for (let k = 0; k < cnt; k++) {
+      const b = k * 5, x0 = st[b + 1], y0 = st[b + 2], x1 = st[b + 3] + 1, y1 = st[b + 4] + 1;   // x1, y1 เป็นขอบแบบ exclusive
+      comps[k] = { id: k + 1, pol, area: st[b], x0, y0, x1, y1, w: x1 - x0, h: y1 - y0 };
+    }
+    return { labels, comps };
+  }, () => connectedComponentsJS(mask, w, h, pol));
+}
+function dilate(m, w, h, r) {
+  return zrun(() => { const n = w * h, pm = zIn(m), po = zalloc(n); Z.dilate(pm, w, h, r, po); return zView(po, n).slice(); }, () => dilateJS(m, w, h, r));
+}
+function inpaintDarkLines(rgba, w, h, o, gray0) {
+  return zrun(() => {
+    const n = w * h, pi = zIn(rgba), po = zalloc(n * 4), pc = zalloc(n), pg = gray0 ? zIn(gray0) : 0;
+    Z.inpaint(pi, po, pc, pg, w, h, o.repairDir !== 'h' ? 1 : 0, o.repairDir !== 'v' ? 1 : 0, o.darkT, o.maxGap);
+    const out = rgba.slice();
+    zBytes(out).set(zView(po, n * 4));
+    return { rgba: out, changed: zView(pc, n).slice() };
+  }, () => inpaintDarkLinesJS(rgba, w, h, o, gray0));
+}
+function fillMasked(rgba, w, h, m) {
+  zrun(() => { const pr = zIn(rgba), pm = zIn(m); Z.fillMasked(pr, w, h, pm); zBytes(rgba).set(zView(pr, rgba.byteLength)); }, () => fillMaskedJS(rgba, w, h, m));
+}
+
+// จับคู่แม่แบบตัวอักษรที่ถูกบัง: ข้อมูลภาพ 4 ชั้นถูกคัดลอกเข้า WASM ครั้งเดียวต่อการเติมหนึ่งภาพ แล้วสแกนทุกตำแหน่งใน WASM
+function zScanOpen(mask, added, occ, core, n) {
+  if (!Z) return null;
+  const m0 = Z.mark();
+  try { return { m0, n, pm: zIn(mask), pa: zIn(added), po: zIn(occ), pc: zIn(core), cap: 20000, pr: zalloc(20000 * 40) }; }
+  catch (e) { Z.release(m0); return null; }
+}
+const zScanClose = zs => { if (zs) Z.release(zs.m0); };
+const zScanSync = (zs, added) => { if (zs) zView(zs.pa, zs.n).set(added); };
+function scanTemplateJS(mask, added, occ, core, t, w, h, oxLo, oxHi, base, left, right, sp, tol) {
+  const out = [];
+  for (let ox = oxLo; ox <= oxHi; ox++)
+    for (let dj = -1; dj <= 1; dj++) {
+      const oy = base + t.dy + dj - t.h;
+      if (oy < 0 || oy + t.h > h) continue;
+      if (!(Math.abs(ox - (left + sp)) <= tol || Math.abs(ox + t.w - (right - sp)) <= tol)) continue;
+      let match = 0, miss = 0, extra = 0, fill = 0;
+      for (let ty = 0; ty < t.h; ty++) for (let tx = 0; tx < t.w; tx++) {
+        const i = (oy + ty) * w + ox + tx, tb = t.bits[ty * t.w + tx], m = mask[i] | added[i];
+        if (occ[i] && !m) { if (tb && core[i]) fill++; continue; }
+        if (tb && m) match++; else if (tb) extra++; else if (m) miss++;
+      }
+      const iou = match / (match + miss + extra || 1);
+      if (iou < 0.78 || match < 0.15 * t.ink || fill < 0.1 * t.ink) continue;
+      out.push({ ox, oy, score: match - 1.5 * (miss + extra), iou, fill });
+    }
+  return out;
+}
+function scanTemplate(zs, mask, added, occ, core, t, w, h, oxLo, oxHi, base, left, right, sp, tol) {
+  if (zs && oxHi >= oxLo) {
+    const m = Z.mark();
+    try {
+      const pb = zIn(t.bits);
+      const cnt = Z.tmatch(zs.pm, zs.pa, zs.po, zs.pc, pb, t.w, t.h, t.ink, w, h, oxLo, oxHi, base + t.dy, left, right, sp, tol, zs.pr, zs.cap);
+      if (cnt < zs.cap) {
+        const f = new Float64Array(Z.memory.buffer, zs.pr, cnt * 5), out = [];
+        for (let k = 0; k < cnt; k++) out.push({ ox: f[k * 5], oy: f[k * 5 + 1], score: f[k * 5 + 2], iou: f[k * 5 + 3], fill: f[k * 5 + 4] });
+        return out;
+      }
+    } catch (e) { /* ตกไปใช้ JS */ } finally { Z.release(m); }
+  }
+  return scanTemplateJS(mask, added, occ, core, t, w, h, oxLo, oxHi, base, left, right, sp, tol);
+}
+
+
+function fadedMaskJS(sub, up, dn, sw, sh, yOff, span, sign, T) {
+  const wm = new Uint8Array(sw * sh), diff = new Float32Array(sw * sh);
+  for (let y = 0; y < sh; y++) {
+    const t = Math.min(1, Math.max(0, (y + yOff) / span));
+    for (let x = 0; x < sw; x++) {
+      let u = up[x], d = dn[x];
+      if (isNaN(u) && isNaN(d)) continue;
+      if (isNaN(u)) u = d; else if (isNaN(d)) d = u;
+      diff[y * sw + x] = sign * (sub[y * sw + x] - (u * (1 - t) + d * t));
+    }
+  }
+  for (let i = 0; i < wm.length; i++) if (diff[i] >= T) wm[i] = 1;
+  return wm;
+}
+function fadedMask(gray, w, up, dn, sw, sh, xa, ya, top, bot, sign, T) {
+  const sub = new Uint8Array(sw * sh);
+  for (let y = 0; y < sh; y++) sub.set(gray.subarray((y + ya) * w + xa, (y + ya) * w + xa + sw), y * sw);
+  const yOff = ya - top, span = Math.max(1, bot - top);
+  return zrun(() => {
+    const ps = zIn(sub), pu = zIn(up), pd = zIn(dn), po = zalloc(sw * sh);
+    Z.fadedMask(ps, pu, pd, sw, sh, yOff, span, sign, T, po);
+    return zView(po, sw * sh).slice();
+  }, () => fadedMaskJS(sub, up, dn, sw, sh, yOff, span, sign, T));
+}
+
+// มัธยฐานจากฮิสโตแกรมค่า 0-255 (ได้ค่าเดียวกับการเรียงอาร์เรย์แล้วหยิบตำแหน่ง len>>1 แต่ไม่ต้องเรียงทีละพิกเซล)
+function medHist(hist, len) {
+  if (!len) return 0;
+  const idx = len >> 1;
+  let acc = 0;
+  for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc > idx) return v; }
+  return 255;
+}
+function orMask(dst, src) {   // dst |= src แก้ใน dst โดยตรง คืนค่า true ถ้า src มีพิกเซลอย่างน้อยหนึ่งจุด
+  return zrun(() => {
+    const n = dst.length, pd = zIn(dst), ps = zIn(src), any = Z.orMask(pd, ps, n);
+    if (any) dst.set(zView(pd, n));
+    return !!any;
+  }, () => { let any = false; for (let i = 0; i < src.length; i++) if (src[i]) { dst[i] = 1; any = true; } return any; });
+}
+function repairedMask(mask, fixed, completed, n) {
+  return zrun(() => {
+    const pm = zIn(mask), pf = fixed ? zIn(fixed) : 0, pc = completed ? zIn(completed) : 0, po = zalloc(n);
+    const count = Z.repairedMask(pm, pf, pc, po, n);
+    return { out: zView(po, n).slice(), count };
+  }, () => {
+    const out = new Uint8Array(n);
+    let count = 0;
+    for (let i = 0; i < mask.length; i++) if (mask[i] && ((fixed && fixed[i]) || (completed && completed[i]))) { out[i] = 1; count++; }
+    return { out, count };
+  });
+}
+function occCore(rgba, mask, near1, n, bg, t2) {
+  return zrun(() => {
+    const pr = zIn(rgba), pm = zIn(mask), pn = zIn(near1), po = zalloc(n), pc = zalloc(n);
+    Z.occCore(pr, pm, pn, n, bg[0], bg[1], bg[2], t2, po, pc);
+    return { occ: zView(po, n).slice(), core: zView(pc, n).slice() };
+  }, () => {
+    const occ = new Uint8Array(n), core = new Uint8Array(n);
+    for (let i = 0, p = 0; i < n; i++, p += 4) {
+      if (mask[i]) continue;
+      const dr = rgba[p] - bg[0], dg = rgba[p + 1] - bg[1], db = rgba[p + 2] - bg[2];
+      if (dr * dr + dg * dg + db * db > t2) { occ[i] = 1; if (!near1[i]) core[i] = 1; }
+    }
+    return { occ, core };
+  });
+}
+/*WORKER_END*/
+// ============================================================
+// 4) ส่วนติดต่อผู้ใช้
+// ============================================================
+let wasmModule = null;   // โมดูลที่คอมไพล์แล้ว ส่งต่อให้ Worker ทุกตัวได้โดยไม่ต้องคอมไพล์ซ้ำ
+(async () => {
+  try {
+    const bin = Uint8Array.from(atob($('wasmB64').textContent.trim()), c => c.charCodeAt(0));
+    wasmModule = await WebAssembly.compile(bin);
+    Z = (await WebAssembly.instantiate(wasmModule, {})).exports;
+    log(`Zig/WASM พร้อมใช้งาน (${(bin.length / 1024).toFixed(1)} KB)`);
+  } catch (err) { Z = null; wasmModule = null; log('โหลด Zig/WASM ไม่ได้ ใช้โค้ด JS แทน: ' + (err.message || err)); }
+})();
+const state = { overlay: false, source: null, scale: 1, result: null, cropTop: 0, busy: false, worker: null, workerLang: '' };
+
+function log(msg) { $('logBox').textContent += '\n' + msg; $('logBox').scrollTop = $('logBox').scrollHeight; }
+function setStatus(msg) { $('status').textContent = msg; }
+const nextPaint = () => new Promise(r => setTimeout(r, 30));
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+function show(canvas) { canvas.dataset.ready = '1'; }
+
+function setBusy(busy) {
+  state.busy = busy;
+  $('imageInput').disabled = busy;
+  $('processBtn').disabled = busy || !state.source;
+  const has = !busy && !!(state.result && state.result.blocks.length);
+  for (const id of ['ocrBtn', 'copyBtn', 'jsonBtn', 'translateBtn', 'overlayBtn', 'allBtn']) $(id).disabled = !has;
+  $('saveBtn').disabled = busy || !state.overlay;
+  for (const b of document.querySelectorAll('.block button')) b.disabled = busy;
+}
+
+function cropRect() {
+  const H = state.source.height;
+  const top = Math.round(H * $('topCrop').value / 100);
+  return { top, height: H - top - Math.round(H * $('bottomCrop').value / 100) };
+}
+
+function drawPreview() {
+  if (!state.source) return;
+  const c = $('previewCanvas'), src = state.source, { top, height } = cropRect();
+  c.width = src.width; c.height = src.height;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(src, 0, 0);
+  ctx.fillStyle = 'rgba(233,30,99,.45)';
+  ctx.fillRect(0, 0, c.width, top); ctx.fillRect(0, top + height, c.width, c.height - top - height);
+  show(c);
+}
+
+for (const input of document.querySelectorAll('input[type=range]')) {
+  const label = $(input.id + 'Val');
+  const sync = () => { label.textContent = input.value; };
+  input.addEventListener('input', () => { sync(); if (input.id.endsWith('Crop')) drawPreview(); });
+  sync();
+}
+
+$('imageInput').addEventListener('change', async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const scale = Math.min(1, MAX_WIDTH / img.width, Math.sqrt(MAX_PIXELS / (img.width * img.height)));
+    const c = document.createElement('canvas');
+    c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);   // PNG โปร่งใส
+    ctx.drawImage(img, 0, 0, c.width, c.height);
+    Object.assign(state, { source: c, scale: c.width / img.width, result: null, overlay: false });
+    delete $('overlayCanvas').dataset.ready;
+    $('tree').replaceChildren();
+    delete $('resultCanvas').dataset.ready; delete $('debugCanvas').dataset.ready;
+    drawPreview();
+    setStatus('พร้อมสแกน');
+    log(`โหลดภาพ ${img.width}×${img.height} → ประมวลผลที่ ${c.width}×${c.height}`);
+  } catch (err) {
+    state.source = null; state.result = null;
+    setStatus('เปิดไฟล์ภาพนี้ไม่ได้'); log('ผิดพลาด: ' + err.message);
+  } finally {
+    URL.revokeObjectURL(url);
+    setBusy(false);
+  }
+});
+
+function syncMode() {
+  const color = ['color', 'both'].includes($('polarity').value);
+  $('colorOpts').hidden = !color; $('repairBox').hidden = !color; $('adaptiveOpts').hidden = color;
+}
+$('polarity').addEventListener('change', syncMode);
+$('autoDark').addEventListener('change', () => { $('darkT').disabled = $('autoDark').checked; });
+syncMode();
+
+// แตะภาพต้นฉบับเพื่อดูดสีตัวอักษร
+$('previewCanvas').addEventListener('click', e => {
+  if (!state.source || state.busy || !['color', 'both'].includes($('polarity').value)) return;
+  const c = $('previewCanvas'), r = c.getBoundingClientRect();
+  const x = Math.min(c.width - 1, Math.max(0, Math.floor((e.clientX - r.left) * c.width / r.width)));
+  const y = Math.min(c.height - 1, Math.max(0, Math.floor((e.clientY - r.top) * c.height / r.height)));
+  const px = state.source.getContext('2d').getImageData(x, y, 1, 1).data;
+  $('textColor').value = '#' + [px[0], px[1], px[2]].map(v => v.toString(16).padStart(2, '0')).join('');
+  setStatus('ดูดสีแล้ว กดสแกนอีกครั้ง');
+});
+
+function readOptions() {
+  const num = id => parseFloat($(id).value);
+  return {
+    polarity: $('polarity').value, k: num('sens'), minH: num('minH'), maxH: num('maxH'), minParts: num('minParts'),
+    textColor: [1, 3, 5].map(i => parseInt($('textColor').value.slice(i, i + 2), 16)), tol: num('tol'),
+    repair: $('repair').checked, repairDir: $('repairDir').value, maxGap: num('maxGap'), darkT: num('darkT'), autoDark: $('autoDark').checked, complete: $('complete').checked, denoise: $('denoise').checked, validate: $('validate').checked, minInk: num('minInk'), faded: $('faded').checked,
+    wordGap: num('wordGap'), lineGap: num('lineGap'), blockGap: num('blockGap'),
+    order: $('order').value, rtl: $('rtl').checked
+  };
+}
+
+// รอบสแกนทั้ง 3 รอบ (ตัวขาว / ตัวดำ / ตัวใหญ่) ไม่ขึ้นต่อกัน จึงรันพร้อมกันบน Worker คนละตัว
+// และ thread หลักไม่ค้างระหว่างสแกน ถ้าใช้ Worker ไม่ได้จะถอยกลับไปสแกนบน thread หลักแบบเดิม (ผลลัพธ์เหมือนกัน)
+const WORKER_TAIL = `
+self.onmessage = e => {
+  try {
+    const { rgba, w, h, o, wasm } = e.data;
+    if (wasm && !Z) { try { Z = new WebAssembly.Instance(wasm, {}).exports; } catch (_) { Z = null; } }
+    const res = analyze(rgba, w, h, o), seen = new Set(), tr = [];
+    const add = a => { if (a && !seen.has(a.buffer)) { seen.add(a.buffer); tr.push(a.buffer); } };
+    add(res.gray);
+    for (const L of Object.values(res.layers)) { add(L.mask); add(L.labels); add(L.repaired); }
+    self.postMessage({ res }, tr);
+  } catch (err) { self.postMessage({ error: err.stack || String(err) }); }
+};`;
+let workerURL = null;
+const passWorkers = [];   // เก็บ Worker ไว้ใช้ซ้ำทุกครั้งที่สแกน (ไม่ต้องสร้างและวอร์มโค้ดใหม่)
+function runPass(rgba, w, h, o, slot = 0) {
+  return new Promise((resolve, reject) => {
+    if (!workerURL) {
+      const code = $('mainScript').textContent;
+      workerURL = URL.createObjectURL(new Blob([code.slice(0, code.indexOf('/*WORKER_' + 'END*/')) + WORKER_TAIL], { type: 'text/javascript' }));
+    }
+    const wk = passWorkers[slot] || (passWorkers[slot] = new Worker(workerURL));
+    const drop = () => { wk.terminate(); if (passWorkers[slot] === wk) passWorkers[slot] = null; };
+    wk.onmessage = e => { if (e.data.error) { drop(); reject(new Error(e.data.error)); } else resolve(e.data.res); };
+    wk.onerror = e => { drop(); reject(new Error(e.message || 'worker error')); };
+    wk.postMessage({ rgba, w, h, o, wasm: wasmModule });
+  });
+}
+async function scanAsync(rgba, w, h, o) {
+  if (typeof Worker !== 'undefined') {
+    try {
+      if (o.polarity !== 'both') return await runPass(rgba, w, h, o, 0);
+      const p = bothOptions(o);
+      const [a, d, g] = await Promise.all([runPass(rgba, w, h, p.color, 0), runPass(rgba, w, h, p.dark, 1), runPass(rgba, w, h, p.big, 2)]);
+      return combineBoth(a, d, g, o);
+    } catch (err) { log('ใช้ Worker ไม่ได้ (' + (err.message || err) + ') สแกนบน thread หลักแทน'); await nextPaint(); }
+  }
+  return analyze(rgba, w, h, o);
+}
+
+$('processBtn').addEventListener('click', async () => {
+  setBusy(true); setStatus('กำลังประมวลผล...');
+  await nextPaint();
+  try {
+    const t0 = performance.now(), { top, height } = cropRect(), W = state.source.width;
+    const data = state.source.getContext('2d').getImageData(0, top, W, height).data;
+    state.cropTop = top;
+    state.result = await scanAsync(data, W, height, readOptions());
+    state.overlay = false; delete $('overlayCanvas').dataset.ready;
+    drawResult(); drawDebugLazy(); renderTree();
+    const { blocks, repairedPixels, darkT, fills, noise } = state.result;
+    if (noise) log(`ตัดสิ่งรบกวนออก ${noise} บรรทัด`);
+    for (const p of state.result.phantoms) log(`ตัดทิ้ง ไม่ใช่ตัวอักษร (${p.box[0]},${p.box[1] + top}) ${p.box[2] - p.box[0]}×${p.box[3] - p.box[1]}: ${p.why.join(', ') || 'แทบไม่เด่นจากพื้น'} [คอนทราสต์ ${p.contrast}]`);
+    if (state.result.extended) log(`กู้พิกเซลตัวอักษรจาง ${state.result.extended} พิกเซล`);
+    if (fills.length) log(`เติมตัวอักษรที่ถูกบัง ${fills.length} ตัว: ` + fills.map(f => `(${f.x},${f.y + top}) ตรง ${f.iou}%${f.unsure ? ' ไม่แน่ใจรูปทรง' : ''}`).join(' ') + ' — ตัวที่เติมเป็นรอยแดงใน Debug ควรตรวจกับภาพจริง');
+    if (darkT !== null) log(`เกณฑ์ความเข้มของเส้น: ${darkT}`);
+    const clipped = blocks.map((b, i) => (b.x0 <= 6 || b.x1 >= W - 6) ? i + 1 : 0).filter(Boolean);
+    if (clipped.length) log(`⚠ กล่องที่ ${clipped.join(', ')} ชิดขอบภาพซ้าย/ขวา ข้อความอาจถูกตัด หรือเป็นแถบคำแปลของเบราว์เซอร์ที่ทับอยู่ ลองปิดการแปลหน้าเว็บแล้วแคปใหม่`);
+    const nLines = blocks.reduce((n, b) => n + b.lines.length, 0);
+    const nWords = blocks.reduce((n, b) => n + b.lines.reduce((m, l) => m + l.words.length, 0), 0);
+    if (repairedPixels) log(`กู้พิกเซลตัวอักษรใต้เส้น ${repairedPixels} พิกเซล`);
+    else if (['color', 'both'].includes($('polarity').value) && $('repair').checked) log('การลบเส้นไม่มีผล (ใช้ได้เมื่อตัวอักษรสว่างกว่าเส้นชัดเจน)');
+    log(`พบ ${blocks.length} กล่อง, ${nLines} บรรทัด, ${nWords} กลุ่มคำ (${Math.round(performance.now() - t0)} ms · ${Z ? 'Zig/WASM' : 'JS'})`);
+    setStatus(blocks.length ? (clipped.length ? 'จัดลำดับเสร็จแล้ว แต่ข้อความชิดขอบภาพ (ดู Logs)' : 'จัดลำดับเสร็จแล้ว') : 'ไม่พบข้อความ ลองดูดสีตัวอักษรใหม่ หรือเปลี่ยน "สีตัวอักษร" เป็นอัตโนมัติ');
+  } catch (err) {
+    state.result = null;
+    setStatus('ประมวลผลไม่สำเร็จ'); log('ผิดพลาด: ' + (err.stack || err.message));
+  } finally { setBusy(false); }
+});
+
+function drawResult() {
+  const res = state.result;
+  if (!res) return;
+  const c = $('resultCanvas'), ctx = c.getContext('2d');
+  c.width = res.w; c.height = res.h;
+  ctx.drawImage(state.source, 0, state.cropTop, res.w, res.h, 0, 0, res.w, res.h);
+  const rect = r => ctx.strokeRect(r.x0 - .5, r.y0 - .5, r.x1 - r.x0 + 1, r.y1 - r.y0 + 1);
+  const size = Math.max(14, Math.round(res.w / 55));
+  res.blocks.forEach((b, i) => {
+    if ($('showWords').checked) { ctx.strokeStyle = '#00ACC1'; ctx.lineWidth = 1; b.lines.forEach(l => l.words.forEach(rect)); }
+    ctx.strokeStyle = '#E91E63'; ctx.lineWidth = 3;
+    ctx.strokeRect(b.x0 - 5, b.y0 - 5, b.x1 - b.x0 + 10, b.y1 - b.y0 + 10);
+    ctx.font = `bold ${size}px Arial`; ctx.textBaseline = 'middle'; ctx.textAlign = 'center';
+    const tag = String(i + 1), tw = Math.max(size * 1.4, ctx.measureText(tag).width + 8);
+    const tx = Math.max(0, b.x0 - 5 - tw / 2), ty = Math.max(0, b.y0 - 5 - size * .7);
+    ctx.fillStyle = '#E91E63'; ctx.fillRect(tx, ty, tw, size * 1.4);
+    ctx.fillStyle = '#fff'; ctx.fillText(tag, tx + tw / 2, ty + size * .7);
+  });
+  show(c);
+}
+$('showWords').addEventListener('change', drawResult);
+
+function drawDebug() {
+  const res = state.result, c = $('debugCanvas'), ctx = c.getContext('2d');
+  c.width = res.w; c.height = res.h;
+  const img = ctx.createImageData(res.w, res.h), px = new Uint32Array(img.data.buffer);
+  px.fill(0xFFFFFFFF);
+  const BLACK = 0xFF000000, GRAY = 0xFFC8C8C8, RED = 0xFF3C1EE6;   // ABGR: (0,0,0) (200,200,200) (230,30,60)
+  const layers = Object.keys(res.layers).map(pol => ({ L: res.layers[pol], used: new Uint8Array(1), pol }));
+  for (const ly of layers) {   // ตารางค้นเลขก้อนที่ใช้งาน (เร็วกว่า Set ที่ต้องค้นทีละพิกเซล) ขนาดครอบคลุมทุกเลขก้อน จึงไม่อ่านเกินขอบ
+    ly.used = new Uint8Array(ly.L.count + 1);
+    for (const b of res.blocks) if (b.pol === ly.pol) for (const l of b.lines) { for (const p of l.glyphs) ly.used[p.id] = 1; for (const p of l.marks) ly.used[p.id] = 1; }
+  }
+  // ทำทีละชั้น: เทา = พิกเซลที่ถูกกรองออก แล้วทับด้วย ดำ/แดง = ส่วนที่ใช้งาน (ชั้นที่มาก่อนในลำดับทับชั้นที่มาทีหลัง เหมือนเดิม)
+  for (const { L } of layers) { const m = L.mask; for (let i = 0; i < m.length; i++) if (m[i]) px[i] = GRAY; }
+  for (let k = layers.length - 1; k >= 0; k--) {
+    const { L, used } = layers[k], labels = L.labels, rep = L.repaired;
+    for (let i = 0; i < labels.length; i++) if (used[labels[i]]) px[i] = rep && rep[i] ? RED : BLACK;
+  }
+  ctx.putImageData(img, 0, 0);
+  ctx.strokeStyle = '#FF9800'; ctx.lineWidth = 3;
+  for (const p of res.phantoms || []) ctx.strokeRect(p.box[0] - 2, p.box[1] - 2, p.box[2] - p.box[0] + 4, p.box[3] - p.box[1] + 4);
+  show(c);
+}
+
+function drawDebugLazy() {
+  if ($('debugCanvas').closest('details').open) drawDebug();
+  else delete $('debugCanvas').dataset.ready;
+}
+$('debugCanvas').closest('details').addEventListener('toggle', () => {
+  if ($('debugCanvas').closest('details').open && state.result && !$('debugCanvas').dataset.ready) drawDebug();
+});
+
+function renderTree() {
+  const tree = $('tree');
+  tree.replaceChildren();
+  state.result.blocks.forEach((b, i) => {
+    const card = el('div', 'block'), head = el('header');
+    const del = el('button', 'alt small', 'ลบกล่อง');
+    del.type = 'button';
+    del.addEventListener('click', () => {
+      if (state.busy) return;
+      state.result.blocks.splice(state.result.blocks.indexOf(b), 1);
+      drawResult(); drawDebugLazy(); renderTree(); setBusy(false);
+    });
+    head.append(el('strong', '', `กล่องที่ ${i + 1}`), el('span', 'meta', { dark: 'ตัวเข้ม', 'dark:big': 'ตัวเข้มขนาดใหญ่', light: 'ตัวสว่าง', color: 'ตามสีที่เลือก' }[b.pol]));
+    head.append(del);
+    card.append(head);
+    b.lines.forEach((l, j) => {
+      const row = el('div', 'line', `บรรทัด ${j + 1}: `);
+      l.words.forEach((wd, k) => row.append(el('span', 'chip', `คำ ${k + 1} · ${wd.x1 - wd.x0}×${wd.y1 - wd.y0}`)));
+      card.append(row);
+    });
+    const thumb = renderBlock(state.result, b);
+    thumb.className = 'thumb';
+    thumb.setAttribute('role', 'img');
+    thumb.setAttribute('aria-label', `ภาพตัดของกล่องที่ ${i + 1}`);
+    show(thumb);
+    const box = el('textarea');
+    box.rows = Math.max(2, b.lines.length);
+    box.placeholder = 'ยังไม่มีข้อความ กด OCR หรือพิมพ์เอง';
+    box.setAttribute('aria-label', `ข้อความกล่องที่ ${i + 1}`);
+    box.value = b.text;
+    box.addEventListener('input', () => { b.text = box.value; });
+    if (b.confidence !== null) head.querySelector('.meta').textContent = `ความมั่นใจ OCR ${b.confidence}%`;
+    const trBox = el('textarea', 'tr');
+    trBox.rows = Math.max(2, b.lines.length);
+    trBox.placeholder = 'คำแปล (กดแปลทุกกล่อง หรือพิมพ์เอง)';
+    trBox.setAttribute('aria-label', `คำแปลกล่องที่ ${i + 1}`);
+    trBox.value = b.tr || '';
+    trBox.addEventListener('input', () => { b.tr = trBox.value; });
+    b.ui = { box, meta: head.querySelector('.meta'), tr: trBox };
+    card.append(thumb, box, trBox);
+    tree.append(card);
+  });
+}
+
+// ---------- OCR ----------
+// OCR อ่าน I (อี) หรือ l (แอล) เป็น 1 หรือ | บ่อย แก้จากบริบท: คำที่เป็นตัวใหญ่ -> I, คำที่เป็นตัวเล็ก -> l
+// ตัวเลข 1 ที่ไม่ติดตัวอักษร จะไม่ถูกแตะ (ยกเว้นคำเดียวในบรรทัดตัวใหญ่ที่ไม่มีเลขอื่น)
+function fixIL(text) {
+  const letters = text.replace(/[^A-Za-z]/g, ''), lineUpper = letters.length >= 3 && letters === letters.toUpperCase();
+  const hasDigit = /[02-9]/.test(text);
+  return text.replace(/\S+/g, tok => {
+    if (!/[1|lI]/.test(tok)) return tok;
+    const others = tok.replace(/[^A-Za-z]|[lI]/g, '');
+    const aloneOnly = /^[1|lI]+$/.test(tok);
+    const mode = /[a-z]/.test(others) ? 'lower' : /[A-Z]/.test(others) ? 'upper' : (aloneOnly && lineUpper && !hasDigit ? 'upper' : null);
+    if (!mode) return tok;
+    const pick = mode === 'upper' ? 'I' : 'l';
+    return [...tok].map((c, i) => {
+      if (c === 'l' || c === 'I') return pick;
+      if (c === '1' || c === '|') return aloneOnly || /[A-Za-z]/.test(tok[i - 1] || '') || /[A-Za-z]/.test(tok[i + 1] || '') ? pick : c;
+      return c;
+    }).join('');
+  });
+}
+function loadTesseract() {
+  if (window.Tesseract) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = TESSERACT_URL;
+    s.onload = resolve;
+    s.onerror = () => { s.remove(); reject(new Error('โหลด Tesseract.js ไม่ได้ ตรวจสอบการเชื่อมต่ออินเทอร์เน็ต')); };
+    document.head.append(s);
+  });
+}
+
+const OCR_LANG = { en: 'eng', th: 'tha', ja: 'jpn', ko: 'kor', 'zh-CN': 'chi_sim', auto: 'tha+eng' };
+// Tesseract หลายตัวทำงานพร้อมกัน (scheduler) แบ่งกันอ่านทีละบรรทัด; ภาษาเดียวเบาและเร็วกว่าสองภาษารวม
+async function getScheduler(lang, n) {
+  const key = lang + '|' + n;
+  if (state.sched && state.schedKey === key) return state.sched;
+  if (state.sched) { await state.sched.terminate(); state.sched = null; }
+  const sched = Tesseract.createScheduler();
+  const workers = await Promise.all(Array.from({ length: n }, async () => {
+    const wk = await Tesseract.createWorker(lang, 1, { logger: m => { if (m.status !== 'recognizing text') setStatus(`OCR: ${m.status}`); } });
+    // อ่านทีละบรรทัด (PSM 7) แม่นกว่าส่งทั้งกล่อง และผูกข้อความกับบรรทัดในโครงสร้างได้ตรง
+    await wk.setParameters({ tessedit_pageseg_mode: '7', preserve_interword_spaces: '1' });
+    return wk;
+  }));
+  workers.forEach(wk => sched.addWorker(wk));
+  state.sched = sched; state.schedKey = key;
+  return sched;
+}
+
+// ผล OCR ที่เป็นขยะ: Tesseract มักเดาสัญลักษณ์หรืออักษรเดี่ยวๆ ออกมาเมื่อภาพไม่ใช่ตัวหนังสือ
+function isGarbageText(text, conf) {
+  const t = (text || '').replace(/\s+/g, '');
+  const alnum = (t.match(/[\p{L}\p{N}]/gu) || []).length;
+  if (!alnum || alnum < 0.5 * t.length) return true;         // ไม่มีตัวอักษรเลย หรือเกือบทั้งหมดเป็นสัญลักษณ์ | ~ _ -
+  if (conf !== null && conf < 25) return true;               // มั่นใจต่ำมาก
+  if (alnum <= 2 && conf !== null && conf < 60) return true;  // อักษรเดี่ยวๆ ที่ไม่ค่อยมั่นใจ
+  return false;
+}
+
+async function runOCR() {
+  setStatus('กำลังเตรียม OCR...');
+  await loadTesseract();
+  const sel = $('lang').value, lang = sel === 'auto' ? (OCR_LANG[$('srcLang').value] || 'tha+eng') : sel;
+  const blocks = state.result.blocks, jobs = [];
+  for (const bl of blocks) for (const line of bl.lines) jobs.push(line);
+  const n = Math.max(1, Math.min(jobs.length, lang.includes('+') ? 2 : 3, (navigator.hardwareConcurrency || 4) - 1));
+  const sched = await getScheduler(lang, n);
+  let done = 0;
+  await Promise.all(jobs.map(async line => {
+    const { data } = await sched.addJob('recognize', renderBlock(state.result, { ...line, lines: [line] }));
+    const t = data.text.trim();
+    line.text = $('fixIL').checked ? fixIL(t) : t;
+    line.conf = typeof data.confidence === 'number' ? data.confidence : null;
+    line.junk = $('dropGarbage').checked && isGarbageText(line.text, line.conf);
+    if (line.junk) line.text = '';
+    setStatus(`OCR ${++done}/${jobs.length} บรรทัด`);
+  }));
+  for (const bl of blocks) {
+    const scores = bl.lines.filter(l => !l.junk).map(l => l.conf).filter(v => v !== null);
+    bl.text = bl.lines.map(l => l.text).filter(Boolean).join('\n');
+    bl.confidence = scores.length ? Math.round(scores.reduce((a, c) => a + c, 0) / scores.length) : null;
+    bl.ui.box.value = bl.text;
+    if (bl.confidence !== null) bl.ui.meta.textContent = `ความมั่นใจ OCR ${bl.confidence}%`;
+  }
+  const junk = blocks.filter(b => b.lines.every(l => l.junk));
+  if (junk.length) {
+    log(`ตัดกล่องที่ OCR อ่านไม่ออก ${junk.length} กล่อง (กล่องที่ ${junk.map(b => blocks.indexOf(b) + 1).join(', ')}) เพราะไม่ใช่ตัวหนังสือจริง`);
+    for (const b of junk) blocks.splice(blocks.indexOf(b), 1);
+    drawResult(); drawDebugLazy(); renderTree();
+  }
+  log('OCR เสร็จ:\n' + fullText());
+}
+
+// ตัวครอบ: ล็อกปุ่มระหว่างทำงาน และรายงานข้อผิดพลาด
+async function guarded(label, fn) {
+  setBusy(true);
+  try { await fn(); }
+  catch (err) { setStatus(label + ' ไม่สำเร็จ'); log('ผิดพลาด: ' + (err.message || err)); }
+  finally { setBusy(false); }
+}
+
+$('ocrBtn').addEventListener('click', () => guarded('OCR', async () => {
+  await runOCR();
+  setStatus('OCR เสร็จแล้ว ตรวจแก้ข้อความในกล่องได้');
+}));
+
+// ============================================================
+// 5) แปลด้วย Google Translate (endpoint ฟรี ไม่ใช้คีย์)
+// ============================================================
+async function googleTranslate(text, sl, tl) {
+  const q = encodeURIComponent(text);
+  const urls = [
+    `https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl=${sl}&tl=${tl}&q=${q}`,
+    `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=${sl}&tl=${tl}&q=${q}`
+  ];
+  let lastErr;
+  for (const url of urls) {
+    try {
+      const r = await fetch(url);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json();
+      let out = '';
+      if (Array.isArray(j) && Array.isArray(j[0])) out = j[0].map(s => (s && s[0]) || '').join('');          // gtx
+      else if (j && Array.isArray(j.sentences)) out = j.sentences.map(s => s.trans || '').join('');          // dict-chrome-ex
+      else if (Array.isArray(j)) out = String(Array.isArray(j[0]) ? j[0][0] : j[0]);
+      if (out.trim()) return out.trim();
+      throw new Error('ไม่มีผลลัพธ์');
+    } catch (err) { lastErr = err; }
+  }
+  throw new Error('เรียก Google Translate ไม่ได้ (' + (lastErr && lastErr.message) + ') ตรวจสอบอินเทอร์เน็ต');
+}
+
+const trCache = new Map();   // ข้อความเดิมที่เคยแปลแล้ว (ภาษาเดียวกัน) ไม่เรียก Google ซ้ำ
+function cachedTranslate(text, sl, tl) {
+  const key = sl + '|' + tl + '|' + text;
+  if (!trCache.has(key)) trCache.set(key, googleTranslate(text, sl, tl).catch(e => { trCache.delete(key); throw e; }));
+  return trCache.get(key);
+}
+async function pool(items, n, fn) {
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (i < items.length) await fn(items[i++]); }));
+}
+
+async function translateBlocks() {
+  const sl = $('srcLang').value, tl = $('dstLang').value, blocks = state.result.blocks;
+  const todo = blocks.filter(b => (b.text || '').trim() && (!(b.tr || '').trim() || b.trSrc !== b.text));
+  if (!blocks.some(b => (b.text || '').trim())) throw new Error('ยังไม่มีข้อความต้นฉบับ กด "อ่านข้อความ (OCR)" ก่อน หรือพิมพ์ในกล่องเอง');
+  let done = 0;
+  await pool(todo, 4, async b => {
+    // บรรทัดในกล่องเดียวกันคือประโยคเดียวที่ถูกตัดบรรทัด จึงต่อเป็นประโยคเดียวก่อนแปล เพื่อให้ได้บริบทครบ
+    const text = b.text.split('\n').map(s => s.trim()).filter(Boolean).join(' ');
+    b.tr = await cachedTranslate(text, sl, tl);
+    b.trSrc = b.text;
+    if (b.ui) b.ui.tr.value = b.tr;
+    setStatus(`แปล ${++done}/${todo.length} กล่อง...`);
+  });
+  log(`แปลแล้ว ${todo.length} กล่อง (${sl} → ${tl})`);
+}
+$('translateBtn').addEventListener('click', () => guarded('แปล', async () => {
+  await translateBlocks();
+  setStatus('แปลเสร็จแล้ว แก้คำแปลในกล่องได้ แล้วกด "สร้างภาพแทนที่ข้อความ"');
+}));
+
+// ============================================================
+// 6) แทนที่ข้อความในภาพด้วยคำแปล
+//    ลบตัวอักษรเดิม -> เกลี่ยสีพื้นรอบๆ มาเติม -> วางคำแปลที่ย่อ/ตัดบรรทัดให้พอดีกรอบ
+// ============================================================
+// เติมพิกเซลที่ถูกลบจากสองข้างของแถวนั้น (ตามแนวนอนและแนวตั้ง) ช่วงที่สั้นกว่าได้น้ำหนักมากกว่า
+// จึงเกลี่ยไล่เฉดของพื้นได้ (เช่น กล่องสีฟ้าไล่สี) ไม่ใช่ถมสีเดียว
+function fillMaskedJS(rgba, w, h, m) {
+  const acc = new Float32Array(w * h * 3), wt = new Float32Array(w * h);
+  const pass = alongX => {
+    const outer = alongX ? h : w, inner = alongX ? w : h;
+    const at = (a, b) => alongX ? a * w + b : b * w + a;
+    for (let a = 0; a < outer; a++) {
+      for (let b = 0; b < inner; b++) {
+        if (!m[at(a, b)]) continue;
+        let e = b;
+        while (e < inner && m[at(a, e)]) e++;
+        const len = e - b, hasL = b > 0, hasR = e < inner;
+        if (hasL || hasR) {
+          const L = at(a, b - 1) * 4, R = at(a, e) * 4, wg = 1 / len;
+          for (let c = b; c < e; c++) {
+            const i = at(a, c), t = (c - b + 1) / (len + 1);
+            for (let k = 0; k < 3; k++)
+              acc[i * 3 + k] += (hasL && hasR ? rgba[L + k] * (1 - t) + rgba[R + k] * t : hasL ? rgba[L + k] : rgba[R + k]) * wg;
+            wt[i] += wg;
+          }
+        }
+        b = e;
+      }
+    }
+  };
+  pass(true); pass(false);
+  for (let i = 0; i < w * h; i++) if (m[i] && wt[i]) for (let k = 0; k < 3; k++) rgba[i * 4 + k] = acc[i * 3 + k] / wt[i];
+}
+
+const medianOf = arr => arr.length ? Uint8Array.from(arr).sort()[arr.length >> 1] : 0;
+const THAI_FONT = "'Noto Sans Thai','Sarabun','Tahoma','Leelawadee UI',sans-serif";
+const segmenter = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter('th', { granularity: 'word' }) : null;
+
+function wrapText(ctx, text, maxW) {
+  const segs = segmenter ? [...segmenter.segment(text)].map(x => x.segment) : text.split(/(\s+)/);
+  const lines = [];
+  let cur = '';
+  for (const s of segs) {
+    if (!s) continue;
+    const punct = /^[\p{P}\s]+$/u.test(s) && !/^\s+$/.test(s);   // เครื่องหมายวรรคตอนไม่ขึ้นบรรทัดใหม่เอง
+    const t = cur + s;
+    if (!punct && cur.trim() && ctx.measureText(t.trimEnd()).width > maxW) { lines.push(cur.trimEnd()); cur = s.trimStart(); }
+    else cur = t;
+  }
+  if (cur.trim()) lines.push(cur.trimEnd());
+  return lines;
+}
+
+function fitText(ctx, text, bw, bh, start) {
+  let best = null;
+  for (let s = Math.max(9, Math.round(start)); s >= 9; s--) {
+    ctx.font = `bold ${s}px ${THAI_FONT}`;
+    const lines = wrapText(ctx, text, bw), lh = s * 1.3;
+    best = { s, lines, lh };
+    if (lines.length * lh <= bh && lines.every(l => ctx.measureText(l).width <= bw * 1.02)) return best;
+  }
+  return best;
+}
+
+function buildOverlay() {
+  const res = state.result, src = state.source, W = res.w, H = res.h, top = state.cropTop;
+  const items = res.blocks.filter(b => (b.tr || '').trim());
+  if (!items.length) throw new Error('ยังไม่มีคำแปล กด "แปลทุกกล่อง" หรือพิมพ์คำแปลในกล่องก่อน');
+  const mode = $('eraseMode').value, r = +$('eraseR').value, fscale = +$('fontScale').value, pad = +$('boxPad').value / 100;
+
+  const c = $('overlayCanvas'), ctx = c.getContext('2d');
+  c.width = src.width; c.height = src.height;
+  ctx.drawImage(src, 0, 0);
+  const img = ctx.getImageData(0, top, W, H), rgba = img.data;
+
+  // 1) เก็บสีตัวอักษรเดิม และทำหน้ากากส่วนที่จะลบ (ก่อนแก้ภาพ)
+  const mask = new Uint8Array(W * H), style = new Map();
+  for (const b of items) {
+    const layer = res.layers[b.pol];
+    const ids = new Uint8Array(layer.count + 1);
+    for (const l of b.lines) for (const c of [...l.glyphs, ...l.marks]) ids[c.id] = 1;
+    const R = [], G = [], B = [], bgR = [], bgG = [], bgB = [];
+    const x0 = Math.max(0, b.x0 - 8), y0 = Math.max(0, b.y0 - 8), x1 = Math.min(W, b.x1 + 8), y1 = Math.min(H, b.y1 + 8);
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+      const i = y * W + x, p = i * 4;
+      if (ids[layer.labels[i]]) { R.push(rgba[p]); G.push(rgba[p + 1]); B.push(rgba[p + 2]); if (mode === 'text') mask[i] = 1; }
+      else if (!layer.mask[i]) { bgR.push(rgba[p]); bgG.push(rgba[p + 1]); bgB.push(rgba[p + 2]); }
+    }
+    if (mode === 'box') {
+      const bx0 = Math.max(0, b.x0 - 4), by0 = Math.max(0, b.y0 - 4), bx1 = Math.min(W, b.x1 + 4), by1 = Math.min(H, b.y1 + 4);
+      for (let y = by0; y < by1; y++) mask.fill(1, y * W + bx0, y * W + bx1);
+    }
+    style.set(b, { ink: [medianOf(R), medianOf(G), medianOf(B)], bg: [medianOf(bgR), medianOf(bgG), medianOf(bgB)] });
+  }
+
+  // 2) ลบ + เกลี่ยพื้นหลัง
+  const m = mode === 'text' && r > 0 ? dilate(mask, W, H, r) : mask;
+  fillMasked(rgba, W, H, m);
+  ctx.putImageData(img, 0, top);
+
+  // 3) วางคำแปล
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
+  for (const b of items) {
+    const { ink, bg } = style.get(b);
+    const lineH = quantile(b.lines.map(l => l.h), 0.5);
+    const bw = (b.x1 - b.x0) * (1 + pad), bh = (b.y1 - b.y0) * (1 + pad * 1.5);
+    const fit = fitText(ctx, b.tr.trim(), bw, bh, lineH * 1.7 * fscale);
+    const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2 + top;
+    const luma = (ink[0] * 299 + ink[1] * 587 + ink[2] * 114) / 1000;
+    ctx.font = `bold ${fit.s}px ${THAI_FONT}`;
+    ctx.lineWidth = Math.max(2, fit.s * 0.14);
+    ctx.strokeStyle = luma > 140 ? 'rgba(0,0,0,.6)' : 'rgba(255,255,255,.8)';
+    ctx.fillStyle = `rgb(${ink[0]},${ink[1]},${ink[2]})`;
+    const y0 = cy - (fit.lines.length * fit.lh) / 2 + fit.lh / 2;
+    fit.lines.forEach((ln, k) => { ctx.strokeText(ln, cx, y0 + k * fit.lh); ctx.fillText(ln, cx, y0 + k * fit.lh); });
+  }
+  show(c);
+  state.overlay = true;
+  log(`วางคำแปลลงภาพ ${items.length} กล่อง (ลบแบบ${mode === 'text' ? 'เฉพาะตัวอักษร' : 'ทั้งกล่อง'})`);
+}
+$('overlayBtn').addEventListener('click', () => guarded('สร้างภาพ', async () => {
+  setStatus('กำลังสร้างภาพ...'); await nextPaint();
+  buildOverlay();
+  setStatus('สร้างภาพเสร็จแล้ว ปรับค่าด้านบนแล้วกดสร้างใหม่ได้');
+  $('overlayCanvas').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}));
+$('saveBtn').addEventListener('click', () => {
+  $('overlayCanvas').toBlob(blob => {
+    const a = el('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'translated.png';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }, 'image/png');
+});
+$('allBtn').addEventListener('click', () => guarded('ทำต่อเนื่อง', async () => {
+  if (state.result.blocks.some(b => !(b.text || '').trim())) await runOCR();
+  await translateBlocks();
+  setStatus('กำลังสร้างภาพ...'); await nextPaint();
+  buildOverlay();
+  setStatus('เสร็จแล้ว ตรวจคำแปลในกล่องแล้วกดสร้างภาพใหม่ได้');
+  $('overlayCanvas').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}));
+
+// ---------- ส่งออก ----------
+const fullText = () => state.result.blocks.map((b, i) => `[${i + 1}] ${b.text || '(ยังไม่มีข้อความ)'}`).join('\n\n');
+
+function toJSON() {
+  // พิกัดอ้างอิงกับภาพต้นฉบับ (ก่อนย่อและก่อนตัดขอบ)
+  const s = state.scale, t = state.cropTop;
+  const box = r => [r.x0 / s, (r.y0 + t) / s, (r.x1 - r.x0) / s, (r.y1 - r.y0) / s].map(Math.round);
+  return {
+    bboxFormat: '[x, y, width, height]',
+    blocks: state.result.blocks.map((b, i) => ({
+      order: i + 1, bbox: box(b), textColor: b.pol, text: b.text, translation: b.tr ?? '', confidence: b.confidence,
+      lines: b.lines.map(l => ({ bbox: box(l), ocrText: l.text ?? '', words: l.words.map(box) }))
+    }))
+  };
+}
+
+$('copyBtn').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText(fullText()); setStatus('คัดลอกแล้ว'); }
+  catch { log(fullText()); setStatus('คัดลอกอัตโนมัติไม่ได้ ข้อความอยู่ใน Logs'); }
+});
+$('jsonBtn').addEventListener('click', () => {
+  const a = el('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(toJSON(), null, 2)], { type: 'application/json' }));
+  a.download = 'context-tree.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
+</script>
+</body>
+</html>
