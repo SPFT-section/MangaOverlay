@@ -13,7 +13,7 @@ inline fn clampi(v: i32, lo: i32, hi: i32) i32 {
 }
 
 /// แปลง ARGB (int) -> gray 8bit : (r*299 + g*587 + b*114) / 1000
-export fn zGray(argb: [*]const u32, gray: [*]u8, n: usize) void {
+pub export fn zGray(argb: [*]const u32, gray: [*]u8, n: usize) void {
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const c = argb[i];
@@ -37,7 +37,7 @@ inline fn addRow(gray: [*]const u8, w: usize, col: [*]f64, colSq: [*]f64, y: usi
 
 /// Sauvola adaptive threshold แบบเลื่อนหน้าต่าง O(w) หน่วยความจำ
 /// col = หน่วยความจำชั่วคราว 2*w (ครึ่งแรกผลรวม ครึ่งหลังผลรวมกำลังสอง)
-export fn zAdaptive(
+pub export fn zAdaptive(
     gray: [*]const u8,
     w: usize,
     h: usize,
@@ -112,7 +112,7 @@ export fn zAdaptive(
 }
 
 /// หน้ากากสี: ระยะกำลังสองใน RGB <= tol^2
-export fn zColorMask(argb: [*]const u32, mask: [*]u8, n: usize, cr: i32, cg: i32, cb: i32, t2: i32) void {
+pub export fn zColorMask(argb: [*]const u32, mask: [*]u8, n: usize, cr: i32, cg: i32, cb: i32, t2: i32) void {
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const c = argb[i];
@@ -134,8 +134,8 @@ inline fn find(parent: [*]i32, a0: i32) i32 {
 }
 
 inline fn join(parent: [*]i32, a0: i32, b0: i32) i32 {
-    var a = find(parent, a0);
-    var b = find(parent, b0);
+    const a = find(parent, a0);
+    const b = find(parent, b0);
     if (a < b) {
         parent[@intCast(b)] = a;
     } else if (b < a) {
@@ -148,7 +148,7 @@ inline fn join(parent: [*]i32, a0: i32, b0: i32) i32 {
 /// Connected components 8 ทิศ (two-pass union-find) — label เรียงตามพิกเซลแรก
 /// stats = 5 ค่าต่อก้อน: area, x0, y0, x1( exclusive), y1(exclusive)
 /// คืนจำนวนก้อน
-export fn zCcl(
+pub export fn zCcl(
     mask: [*]const u8,
     w: usize,
     h: usize,
@@ -236,13 +236,14 @@ export fn zCcl(
 }
 
 /// 膨胀แบบกล่อง (แยกแนวนอน/แนวตั้ง) — out ต้องคนละบัฟเฟอร์กับ m, run = IntArray(w)
-export fn zDilate(m: [*]const u8, w: usize, h: usize, r: usize, out: [*]u8, run: [*]i32) void {
+pub export fn zDilate(m: [*]const u8, w: usize, h: usize, r: usize, out: [*]u8, run: [*]i32) void {
     const rr: i32 = @intCast(r);
     @memset(out[0 .. w * h], 0);
     // แนวนอน: อ่าน m เขียน out
     var y: usize = 0;
     var i: usize = 0;
     while (y < h) : (y += 1) {
+        i = y * w;
         var last: i32 = -1000000000;
         var x: usize = 0;
         while (x < w) : (x += 1) {
@@ -259,7 +260,7 @@ export fn zDilate(m: [*]const u8, w: usize, h: usize, r: usize, out: [*]u8, run:
             if (last - @as(i32, @intCast(x2)) <= rr) out[i] = 1;
         }
     }
-    // แนวตั้ง: อ่าน/เขียน out ในที่ (out ถูก memset 0 มาแล้วจากฝั่ง Kotlin)
+    // แนวตั้ง: ขยายลงแล้วขยายขึ้นในที่ (t⊕[0,r] แล้ว ⊕[-r,0] = t⊕[-r,r] เท่ากับ JS)
     var x: usize = 0;
     while (x < w) : (x += 1) run[x] = -1000000000;
     i = 0;
@@ -290,7 +291,7 @@ export fn zDilate(m: [*]const u8, w: usize, h: usize, r: usize, out: [*]u8, run:
 
 /// ลบเส้นเข้มบางที่ทับตัวอักษร (เกลี่ยสีสองข้าง) — เขียนผลลง out
 /// src = IntArray(n) ชั่วคราว, gray2 = ByteArray(n) ชั่วคราว, occ = ByteArray(max(w,h))
-export fn zInpaint(
+pub export fn zInpaint(
     argb: [*]const u32,
     out: [*]u32,
     changed: [*]u8,
@@ -400,7 +401,7 @@ inline fn clampf(v: f64) f64 {
 
 /// เติมพิกเซลที่ถูกลบด้วยการเกลี่ยสีจากสองข้าง (แนวนอน + แนวตั้ง)
 /// acc = FloatArray(n*3), wt = FloatArray(n) ใช้เป็นหน่วยความจำชั่วคราว
-export fn zFillMasked(
+pub export fn zFillMasked(
     argb: [*]u32,
     w: usize,
     h: usize,
@@ -418,9 +419,10 @@ export fn zFillMasked(
         if (m[i] == 0 or wt[i] == 0) continue;
         const c = argb[i];
         const a: u32 = c & 0xFF000000;
-        const r = acc[i * 3 + 0] / wt[i];
-        const g = acc[i * 3 + 1] / wt[i];
-        const b = acc[i * 3 + 2] / wt[i];
+        // คำนวณเป็น f64 เหมือน JS แล้วตัดทศนิยม (ให้ผลไบต์ต่อไบต์ตรงกับต้นฉบับ)
+        const r = @as(f64, acc[i * 3 + 0]) / @as(f64, wt[i]);
+        const g = @as(f64, acc[i * 3 + 1]) / @as(f64, wt[i]);
+        const b = @as(f64, acc[i * 3 + 2]) / @as(f64, wt[i]);
         argb[i] = a | (@as(u32, @intFromFloat(clampf(r))) << 16) |
             (@as(u32, @intFromFloat(clampf(g))) << 8) | @as(u32, @intFromFloat(clampf(b)));
     }
@@ -458,20 +460,20 @@ fn fillPass(
             if (hasL or hasR) {
                 const lc = argb[if (alongX) a * w + (b - 1) else (b - 1) * w + a];
                 const rc = if (hasR) argb[if (alongX) a * w + e else e * w + a] else 0;
-                const wg: f32 = 1.0 / @as(f32, @floatFromInt(len));
+                const wg: f64 = 1.0 / @as(f64, @floatFromInt(len));
                 var c: usize = b;
                 while (c < e) : (c += 1) {
                     const idx = if (alongX) a * w + c else c * w + a;
-                    const t: f32 = @as(f32, @floatFromInt(c - b + 1)) / @as(f32, @floatFromInt(len + 1));
-                    const lr: f32 = @floatFromInt((lc >> 16) & 255);
-                    const lg: f32 = @floatFromInt((lc >> 8) & 255);
-                    const lb: f32 = @floatFromInt(lc & 255);
-                    const rr: f32 = @floatFromInt((rc >> 16) & 255);
-                    const rg: f32 = @floatFromInt((rc >> 8) & 255);
-                    const rb: f32 = @floatFromInt(rc & 255);
-                    var vr: f32 = undefined;
-                    var vg: f32 = undefined;
-                    var vb: f32 = undefined;
+                    const t: f64 = @as(f64, @floatFromInt(c - b + 1)) / @as(f64, @floatFromInt(len + 1));
+                    const lr: f64 = @floatFromInt((lc >> 16) & 255);
+                    const lg: f64 = @floatFromInt((lc >> 8) & 255);
+                    const lb: f64 = @floatFromInt(lc & 255);
+                    const rr: f64 = @floatFromInt((rc >> 16) & 255);
+                    const rg: f64 = @floatFromInt((rc >> 8) & 255);
+                    const rb: f64 = @floatFromInt(rc & 255);
+                    var vr: f64 = undefined;
+                    var vg: f64 = undefined;
+                    var vb: f64 = undefined;
                     if (hasL and hasR) {
                         vr = lr * (1 - t) + rr * t;
                         vg = lg * (1 - t) + rg * t;
@@ -485,10 +487,11 @@ fn fillPass(
                         vg = rg;
                         vb = rb;
                     }
-                    acc[idx * 3 + 0] += vr * wg;
-                    acc[idx * 3 + 1] += vg * wg;
-                    acc[idx * 3 + 2] += vb * wg;
-                    wt[idx] += wg;
+                    // JS เก็บลง Float32Array: บวกเป็น f64 แล้วปัดเป็น f32 ตอนเก็บ
+                    acc[idx * 3 + 0] = @floatCast(@as(f64, acc[idx * 3 + 0]) + vr * wg);
+                    acc[idx * 3 + 1] = @floatCast(@as(f64, acc[idx * 3 + 1]) + vg * wg);
+                    acc[idx * 3 + 2] = @floatCast(@as(f64, acc[idx * 3 + 2]) + vb * wg);
+                    wt[idx] = @floatCast(@as(f64, wt[idx]) + wg);
                 }
             }
             b = e;
@@ -497,6 +500,6 @@ fn fillPass(
 }
 
 /// จำนวนก้อนสูงสุดที่อาจเกิดขึ้น (ขนาด parent/ids ที่ฝั่ง Kotlin ต้องจัดสรร)
-export fn zCclScratch(w: usize, h: usize) usize {
+pub export fn zCclScratch(w: usize, h: usize) usize {
     return ((w + 1) >> 1) * ((h + 1) >> 1) + 2;
 }

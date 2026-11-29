@@ -28,7 +28,7 @@ fn toRgba(px: [*]const u32, dst: [*]u8, n: usize) void {
     }
 }
 
-fn main() !void {
+pub fn main() !void {
     const n = W * H;
     const rgba = c.malloc(n * 4) orelse return error.Oom;
     defer c.free(rgba);
