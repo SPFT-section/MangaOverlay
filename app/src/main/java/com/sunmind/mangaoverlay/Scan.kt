@@ -140,7 +140,7 @@ object Scan {
         }
         dropHoles(sets)
 
-        var lines = ArrayList<Line>()
+        var lines: MutableList<Line> = ArrayList()
         for (i in pols.indices) {
             val pol = pols[i]
             val layer = layers[pol] ?: continue
@@ -691,7 +691,7 @@ object Scan {
     // ---------------------------------------------------------------- repair / threshold
     private fun autoDarkThreshold(px: IntArray, gray: ByteArray, w: Int, h: Int, color: Int, tol: Int, minH: Int, maxH: Int): Int? {
         val mask = colorMask(px, w * h, color, tol)
-        val cc = connectedComponents(mask, w, h, "color")
+        val cc = connectedComponents(mask, w, h, "color", IntArray(w * h))
         val cls = classify(cc.comps, minH, maxH)
         val near = dilate(mask, w, h, 2)
         val hist = DoubleArray(256)

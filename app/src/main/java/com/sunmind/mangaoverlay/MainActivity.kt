@@ -94,7 +94,7 @@ class MainActivity : Activity() {
 
     private fun line() = View(this).apply { setBackgroundColor(LINE) }
 
-    private fun divider() = addView(line(), LinearLayout.LayoutParams(-1, 1))
+    private fun LinearLayout.divider() = addView(line(), LinearLayout.LayoutParams(-1, 1))
 
     private fun toggleRow(title: String, desc: String, on: Boolean, set: (Boolean) -> Unit): View {
         val sw = Switch(this).apply {
