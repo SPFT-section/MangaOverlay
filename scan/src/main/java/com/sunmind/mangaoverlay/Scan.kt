@@ -19,85 +19,36 @@ import kotlin.math.sqrt
  * รวมเป็นบรรทัด/กล่องตามรูปทรง -> เรียงลำดับการอ่าน -> สร้างมาสก์ไว้ลบตัวอักษรเดิม
  * ทุกขั้นทำงานบนพิกเซลโดยตรง จึงเร็วและทำงานออฟไลน์ได้
  */
-class Comp(
-    val id: Int,
-    val pol: String,
-    var area: Int,
-    var x0: Int,
-    var y0: Int,
-    var x1: Int,
-    var y1: Int,
-    var w: Int = 0,
-    var h: Int = 0
-)
-
-class Layer(val mask: ByteArray, val labels: IntArray, val count: Int, val src: IntArray)
-
-class GlyphSet(val glyphs: MutableList<Comp>, val marks: MutableList<Comp>)
-
-class Line(
-    var pol: String,
-    val glyphs: MutableList<Comp>,
-    val marks: MutableList<Comp>,
-    var x0: Int,
-    var y0: Int,
-    var x1: Int,
-    var y1: Int,
-    var h: Int,
-    val layer: Layer
-)
-
-class Block(
-    var pol: String,
-    val lines: MutableList<Line>,
-    var x0: Int,
-    var y0: Int,
-    var x1: Int,
-    var y1: Int,
-    val layer: Layer
-) {
-    var text: String = ""
-    var conf: Float = -1f
-}
-
-class ScanResult(val gray: ByteArray, val w: Int, val h: Int, val blocks: List<Block>)
-
-data class ScanOpts(
-    val polarity: String = "both",
-    val k: Double = 0.2,
-    val minH: Int = 8,
-    val maxHp: Int = 12,
-    val minParts: Int = 2,
-    val minInk: Int = 40,
-    val denoise: Boolean = true,
-    val validate: Boolean = true,
-    val repair: Boolean = true,
-    val autoDark: Boolean = true,
-    val textColor: Int = 0xFFFFFF,
-    val tol: Int = 110,
-    val darkT: Int = 95,
-    val maxGap: Int = 14,
-    val repairDir: String = "both",
-    val lineGap: Double = 1.2,
-    val blockGap: Double = 1.5,
-    val order: String = "rows",
-    val rtl: Boolean = true
-)
-
-/** ภาพกรอบที่ลบตัวอักษรเดิมแล้ว + ตำแหน่ง/สีที่ใช้วางคำแปล */
-class Built(val r: Rect, val text: String, val bg: Int, val ink: Int, val patch: Bitmap?, val pad: Int)
-
 object Scan {
     // ---------------------------------------------------------------- entry
-    fun run(px: IntArray, w: Int, h: Int, o: ScanOpts): ScanResult = analyze(px, w, h, o)
+    fun run(px: IntArray, w: Int, h: Int, o: ScanOpts): ScanResult =
+        if (o.polarity == "both") analyzeBoth(px, w, h, o) else analyze(px, w, h, o)
 
     private fun analyze(px: IntArray, w: Int, h: Int, o: ScanOpts): ScanResult {
         val gray = toGray(px)
+        val lines = passLines(px, gray, w, h, o, 0, false)
+        val blocks = dedupeBlocks(readingOrder(buildBlocks(lines, o.blockGap), o.order, o.rtl))
+        return ScanResult(gray, w, h, blocks)
+    }
+
+    /** label map ต่อหนึ่งขั้วสี: ช่อง 0/1 ใช้บัฟเฟอร์ร่วม (ไม่มี GC) ช่องถัดไปจัดสรรใหม่ เพราะถูกอ้างพร้อมกันตอนรวมบรรทัด */
+    private fun labelsFor(slot: Int, w: Int, h: Int): IntArray {
+        if (Native.ok && slot <= 1) {
+            val b = Native.buf(w, h)
+            return if (slot == 0) b.labelsA else b.labelsB
+        }
+        return IntArray(w * h)
+    }
+
+    /**
+     * หนึ่งรอบสแกน -> บรรทัดที่ผ่านการกรองแล้ว (ยังไม่จัดกลุ่มเป็นกล่อง)
+     * slot0 = ช่อง label map แรกที่รอบนี้ใช้ ; ownMasks = สำเนา mask ของ Sauvola เพราะรอบถัดไปจะเขียนทับบัฟเฟอร์ร่วม
+     */
+    private fun passLines(px: IntArray, gray: ByteArray, w: Int, h: Int, o: ScanOpts, slot0: Int, ownMasks: Boolean): MutableList<Line> {
         val maxH = max(o.minH * 3, (w * o.maxHp / 100.0).roundToInt())
         var src = px
         val masks = HashMap<String, ByteArray>()
         val pols: List<String>
-        val buf = if (Native.ok) Native.buf(w, h) else null
 
         if (o.polarity == "color") {
             pols = listOf("color")
@@ -110,7 +61,7 @@ object Scan {
             }
             masks["color"] = colorMask(src, w * h, o.textColor, o.tol)
         } else {
-            val win = max(25, (w / 24.0).roundToInt()) or 1
+            val win = max(25, (w / o.winDiv.toDouble()).roundToInt()) or 1
             val want = if (o.polarity == "dark" || o.polarity == "light") o.polarity else null
             val m = adaptiveMasks(gray, w, h, win, o.k, 12, want)
             pols = when (o.polarity) {
@@ -118,39 +69,88 @@ object Scan {
                 "light" -> listOf("light")
                 else -> listOf("dark", "light")
             }
-            if (pols.contains("dark") && m.first != null) masks["dark"] = m.first!!
-            if (pols.contains("light") && m.second != null) masks["light"] = m.second!!
+            if (pols.contains("dark") && m.first != null) masks["dark"] = if (ownMasks) m.first!!.copyOf() else m.first!!
+            if (pols.contains("light") && m.second != null) masks["light"] = if (ownMasks) m.second!!.copyOf() else m.second!!
+        }
+
+        val active = pols.filter { masks[it] != null }
+        // แต่ละขั้วสีใช้ label map ของตัวเอง เพราะถูกอ้างถึงพร้อมกันตอนรวมบรรทัด
+        val labelOf = HashMap<String, IntArray>()
+        active.forEachIndexed { i, pol -> labelOf[pol] = labelsFor(slot0 + i, w, h) }
+
+        val ccCache = HashMap<String, CC>()
+        // เติมตัวอักษรที่ถูกวัตถุกว้างบัง (พอร์ตจาก v6 completeMissing) : แก้ mask สีตรงๆ ก่อนกู้ตัวจาง
+        // ผลแยกก้อนเก็บซ้ำได้เฉพาะเมื่อไม่มีขั้นกู้ตัวจางต่อ (ขั้นนั้นแยกก้อนใหม่เองอยู่แล้ว)
+        if (o.complete && o.polarity == "color") {
+            Complete.run(src, w, h, masks["color"]!!, o, maxH, labelOf["color"]!!).cc?.let {
+                if (!o.faded) ccCache["color"] = it
+            }
+        }
+
+        // กู้ตัวอักษรจางใต้เงา/หมอก (พอร์ตจาก Context Sequencer v6) : แก้ mask ตรงๆ ถ้า mask ไม่เปลี่ยนใช้ผลแยกก้อนซ้ำได้
+        if (o.faded) {
+            for (pol in active) {
+                val eff = if (pol == "color") (if (luma(o.textColor) > 128) "light" else "dark") else pol
+                Faded.extend(gray, w, h, masks[pol]!!, eff, o, maxH, labelOf[pol]!!)?.let { ccCache[pol] = it }
+            }
         }
 
         val layers = HashMap<String, Layer>()
         val sets = ArrayList<GlyphSet>()
-        var slot = 0
-        for (pol in pols) {
-            val mask = masks[pol] ?: continue
-            // แต่ละขั้วสีใช้ label map ของตัวเอง เพราะถูกอ้างถึงพร้อมกันตอนรวมบรรทัด
-            val labels = when {
-                buf == null -> IntArray(w * h)
-                slot == 0 -> buf.labelsA
-                else -> buf.labelsB
-            }
-            slot++
-            val cc = connectedComponents(mask, w, h, pol, labels)
+        for (pol in active) {
+            val mask = masks[pol]!!
+            val cc = ccCache[pol] ?: connectedComponents(mask, w, h, pol, labelOf[pol]!!)
             layers[pol] = Layer(mask, cc.labels, cc.comps.size, src)
             sets.add(classify(cc.comps, o.minH, maxH))
         }
         dropHoles(sets)
 
         var lines: MutableList<Line> = ArrayList()
-        for (i in pols.indices) {
-            val pol = pols[i]
+        for (i in active.indices) {
+            val pol = active[i]
             val layer = layers[pol] ?: continue
-            val set = sets.getOrNull(i) ?: continue
-            lines.addAll(buildLines(set, pol, maxH, o.lineGap, layer))
+            lines.addAll(buildLines(sets[i], pol, maxH, o.lineGap, layer))
         }
         lines = lines.filter { it.glyphs.size + it.marks.size >= o.minParts }.toMutableList()
         lines = resolvePolarity(lines).toMutableList()
         if (o.validate) lines = validateLines(lines, gray, w, h, o.minInk).toMutableList()
         if (o.denoise) lines = denoiseLines(lines).toMutableList()
+        return lines
+    }
+
+    /**
+     * โหมดรวม (พอร์ตจาก analyzeBoth/combineBoth ของ v6): สแกน 3 รอบแล้วรวมเป็นชุดเดียว
+     *  1) ตัวอักษรตามสีที่เลือก  2) ตัวเข้ม  3) ตัวใหญ่มาก (เสียงตะโกน/ชื่อตอน) หน้าต่างกว้างขึ้น เพดานความสูงสูงขึ้น
+     * รันทีละรอบ เพราะบัฟเฟอร์ native ใช้ร่วมกัน ช้ากว่าโหมดปกติ ~2-3 เท่า
+     */
+    private fun analyzeBoth(px: IntArray, w: Int, h: Int, o: ScanOpts): ScanResult {
+        val gray = toGray(px)
+        val a = passLines(px, gray, w, h, o.copy(polarity = "color"), 0, true)
+        val d = passLines(px, gray, w, h, o.copy(polarity = "dark"), 1, true)
+        val big = o.copy(polarity = "dark", winDiv = 8, maxHp = max(o.maxHp, 25), minH = max(o.minH, 30), faded = false)
+        val g = passLines(px, gray, w, h, big, 2, false)
+
+        var lines: List<Line> = resolvePolarity(a + d)
+        // เศษที่เล็กกว่าข้อความจริงมาก (จุดเล็กๆ ในภาพ) ตัดทิ้ง ; ตัวเข้มทั้งหน้ามักได้เศษเงา จึงต้องมีอย่างน้อย 5 ตัวเมื่อหน้านี้มีข้อความจริงอยู่แล้ว
+        val real = lines.filter { it.glyphs.size >= 8 }
+        if (real.isNotEmpty()) {
+            val bigH = real.maxOf { it.h }
+            lines = lines.filter { it.h >= 0.5 * bigH && (it.pol != "dark" || it.glyphs.size >= 5) }
+        }
+        // ตัวใหญ่: รับเฉพาะบรรทัดที่ไม่ทับกับที่เจอแล้ว และมีตัวอักษรอย่างน้อย 4 ตัว
+        g.forEach { it.pol = "dark:big" }
+        val huge = g.filter { l -> lines.none { K -> overlapX(K, l) > 0 && overlapY(K, l) > 0 } }
+        val bigLines = huge.filter { it.glyphs.size >= 4 && it.h >= 40 }
+        // จุดของ ! และเศษที่ตกอยู่ในกรอบของบรรทัดใหญ่ ให้เป็นส่วนของบรรทัดนั้น
+        for (s in huge) {
+            if (s in bigLines) continue
+            val host = bigLines.firstOrNull { L ->
+                s.h < 0.5 * L.h && s.x0 >= L.x0 - 0.1 * L.h && s.x1 <= L.x1 + 0.1 * L.h &&
+                    s.y0 >= L.y0 - 0.1 * L.h && s.y1 <= L.y1 + 0.1 * L.h
+            }
+            if (host != null) { host.marks.addAll(s.glyphs); host.marks.addAll(s.marks) }
+        }
+        lines = lines + bigLines
         val blocks = dedupeBlocks(readingOrder(buildBlocks(lines, o.blockGap), o.order, o.rtl))
         return ScanResult(gray, w, h, blocks)
     }
@@ -169,10 +169,10 @@ object Scan {
     fun luma(c: Int): Double = (((c shr 16) and 255) * 299 + ((c shr 8) and 255) * 587 + (c and 255) * 114) / 1000.0
 
     /** Sauvola แบบเลื่อนหน้าต่าง เก็บผลรวม O(width) : ได้ทั้งตัวเข้มและตัวสว่างในรอบเดียว */
-    private fun adaptiveMasks(gray: ByteArray, w: Int, h: Int, win: Int, k: Double, minContrast: Int, want: String?): Pair<ByteArray?, ByteArray?> {
+    internal fun adaptiveMasks(gray: ByteArray, w: Int, h: Int, win: Int, k: Double, minContrast: Int, want: String?, useNative: Boolean = true): Pair<ByteArray?, ByteArray?> {
         val wantD = want != "light"
         val wantL = want != "dark"
-        if (Native.ok) {
+        if (useNative && Native.ok) {
             val b = Native.buf(w, h)
             val d = if (wantD) b.dark else null
             val l = if (wantL) b.light else null
@@ -249,10 +249,10 @@ object Scan {
     }
 
     /** connected components 8 ทิศ แบบ two-pass union-find (label เรียงตามพิกเซลแรก) */
-    private class CC(val labels: IntArray, val comps: List<Comp>)
+    internal class CC(val labels: IntArray, val comps: List<Comp>)
 
-    private fun connectedComponents(mask: ByteArray, w: Int, h: Int, pol: String, labels: IntArray): CC {
-        if (Native.ok) {
+    internal fun connectedComponents(mask: ByteArray, w: Int, h: Int, pol: String, labels: IntArray, useNative: Boolean = true): CC {
+        if (useNative && Native.ok) {
             val b = Native.buf(w, h)
             val cnt = Native.ccl(mask, w, h, labels, b.stats, b.parent, b.ids, Native.Buf.CAP)
             val comps = ArrayList<Comp>(cnt)
@@ -343,7 +343,7 @@ object Scan {
         return CC(labels, comps)
     }
 
-    private fun classify(comps: List<Comp>, minH: Int, maxH: Int): GlyphSet {
+    internal fun classify(comps: List<Comp>, minH: Int, maxH: Int): GlyphSet {
         val glyphs = ArrayList<Comp>()
         val marks = ArrayList<Comp>()
         for (c in comps) {
@@ -410,7 +410,7 @@ object Scan {
         return intArrayOf(x0, y0, x1, y1)
     }
 
-    private fun quantile(values: List<Int>, q: Double): Int {
+    internal fun quantile(values: List<Int>, q: Double): Int {
         if (values.isEmpty()) return 0
         val s = values.sorted()
         return s[min(s.size - 1, floor(s.size * q).toInt())]
@@ -424,7 +424,7 @@ object Scan {
         return Line(pol, glyphs, ArrayList(), b[0], b[1], b[2], b[3], quantile(glyphs.map { it.h }, 0.7), layer)
     }
 
-    private fun buildLines(set: GlyphSet, pol: String, maxH: Int, lineGap: Double, layer: Layer): List<Line> {
+    internal fun buildLines(set: GlyphSet, pol: String, maxH: Int, lineGap: Double, layer: Layer): List<Line> {
         val g = set.glyphs.sortedBy { it.x0 }
         val uf = IntArray(g.size) { it }
 

@@ -6,8 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ZIG="${ZIG:-zig}"
-SRC=app/src/main/zig
-OUT=app/src/main/jniLibs
+SRC=core/src/main/zig
+OUT=core/src/main/jniLibs
 
 target_of() {
   case "$1" in

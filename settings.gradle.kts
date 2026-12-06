@@ -1,4 +1,4 @@
 pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
 dependencyResolutionManagement { repositories { google(); mavenCentral() } }
 rootProject.name = "MangaOverlay"
-include(":app")
+include(":core", ":lang", ":scan", ":track", ":app")

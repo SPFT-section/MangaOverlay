@@ -90,10 +90,19 @@ object Prefs {
         get() = sp.getBoolean("validate", true)
         set(v) { sp.edit().putBoolean("validate", v).apply() }
 
+    var faded: Boolean
+        get() = sp.getBoolean("faded", true)
+        set(v) { sp.edit().putBoolean("faded", v).apply() }
+
     /** ลบเส้นเข้มที่ทับตัวอักษร (เฉพาะโหมด color) */
     var repair: Boolean
         get() = sp.getBoolean("repair", false)
         set(v) { sp.edit().putBoolean("repair", v).apply() }
+
+    /** เติมตัวอักษรที่ถูกวัตถุกว้างบังด้วยแม่แบบจากตัวอักษรอื่นในภาพ (เฉพาะโหมด color) */
+    var complete: Boolean
+        get() = sp.getBoolean("complete", false)
+        set(v) { sp.edit().putBoolean("complete", v).apply() }
 
     /** สีตัวอักษรสำหรับโหมด color */
     var textColor: Int

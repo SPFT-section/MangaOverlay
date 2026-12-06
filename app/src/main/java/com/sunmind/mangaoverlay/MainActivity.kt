@@ -218,13 +218,13 @@ class MainActivity : Activity() {
             addView(seekRow("ชดเชยความหน่วงตอนเลื่อน", 0, 120, Prefs.lead, { "$it ms" }) { Prefs.lead = it })
         }
 
-        val modes = listOf("auto", "dark", "light", "color")
+        val modes = listOf("auto", "dark", "light", "color", "both")
         val scan = card {
             addView(section("ตัวแยกตัวอักษร (เร็วแบบ native ไม่ใช้ AI)"))
             addView(tv("แยกตัวอักษรจากพิกเซลด้วย Sauvola/ระยะสี แล้วรวมเป็นบรรทัดและกล่องเหมือนแอป HTML " +
                 "จากนั้นอ่านด้วย ML Kit เฉพาะกรอบที่พบ และลบตัวอักษรเดิมด้วยการเกลี่ยสีจากสองข้าง", 12f, SUB)
                 .apply { setLineSpacing(0f, 1.15f) })
-            addView(chipRow("สีตัวอักษร", listOf("อัตโนมัติ", "ตัวเข้ม", "ตัวสว่าง", "ตามสี"), modes.indexOf(Prefs.polarity).coerceAtLeast(0)) {
+            addView(chipRow("สีตัวอักษร", listOf("อัตโนมัติ", "ตัวเข้ม", "ตัวสว่าง", "ตามสี", "ทุกแบบ"), modes.indexOf(Prefs.polarity).coerceAtLeast(0)) {
                 Prefs.polarity = modes[it]
             })
             addView(tv("สีตัวอักษร (โหมดตามสี) — #RRGGBB", 14f, TXT), lp(10))
@@ -240,7 +240,11 @@ class MainActivity : Activity() {
             divider()
             addView(toggleRow("ตรวจสอบบรรทัด", "ตัดเส้นบาง รูปทรงผิด และคอนทราสต์ต่ำ", Prefs.validate) { Prefs.validate = it })
             divider()
+            addView(toggleRow("กู้ตัวอักษรจาง", "ต่อตัวอักษรที่จางใต้เงา/หมอกจากบรรทัดที่เจอแล้ว", Prefs.faded) { Prefs.faded = it })
+            divider()
             addView(toggleRow("ลบเส้นทับตัวอักษร", "เฉพาะโหมดตามสี: เกลี่ยสีกลบเส้นเข้มที่พาดตัวอักษร", Prefs.repair) { Prefs.repair = it })
+            divider()
+            addView(toggleRow("เติมตัวอักษรที่ถูกบัง", "เฉพาะโหมดตามสี: จับคู่แม่แบบจากตัวอักษรอื่นในภาพ เติมส่วนที่ถูกวัตถุกว้างบัง (ช้าลงเล็กน้อย)", Prefs.complete) { Prefs.complete = it })
             divider()
             addView(toggleRow("แก้ 1/l/I", "แก้ตัวอักษรที่ OCR อ่านสลับกันบ่อยในฟอนต์มังงะ", Prefs.fixIL) { Prefs.fixIL = it })
             divider()
