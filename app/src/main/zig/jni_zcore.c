@@ -163,7 +163,8 @@ Java_com_sunmind_mangaoverlay_Native_fillMasked(JNIEnv *env, jobject thiz, jintA
 
 extern void zErode(const uint8_t *m, size_t w, size_t h, size_t r, uint8_t *out, int32_t *run);
 extern void zColorAdaptive(const uint32_t *argb, size_t w, size_t h, size_t win, int32_t minDist,
-                           int32_t minLuma, uint8_t *dark, uint8_t *light, int32_t *col);
+                           int32_t minLuma, uint8_t *dark, uint8_t *light, int32_t *col,
+                           uint8_t *merged);
 extern void zFillHarmonic(uint32_t *argb, size_t w, size_t h, const uint8_t *m, float *acc,
                           float *acc2, size_t iters, uint8_t *dil, int32_t *run);
 extern size_t zTrackStep(const uint8_t *prev, const uint8_t *cur, size_t w, size_t h,
@@ -191,19 +192,21 @@ JNIEXPORT void JNICALL
 Java_com_sunmind_mangaoverlay_Native_colorAdaptive(JNIEnv *env, jobject thiz, jintArray argb,
                                                    jint w, jint h, jint win, jint minDist,
                                                    jint minLuma, jbyteArray dark, jbyteArray light,
-                                                   jintArray col) {
+                                                   jintArray col, jbyteArray both) {
     (void)thiz;
     jint *a = ENV->GetIntArrayElements(env, argb, NULL);
-    jbyte *d = ENV->GetByteArrayElements(env, dark, NULL);
-    jbyte *l = ENV->GetByteArrayElements(env, light, NULL);
+    jbyte *d = dark != NULL ? ENV->GetByteArrayElements(env, dark, NULL) : NULL;
+    jbyte *l = light != NULL ? ENV->GetByteArrayElements(env, light, NULL) : NULL;
     jint *c = ENV->GetIntArrayElements(env, col, NULL);
-    if (a != NULL && d != NULL && l != NULL && c != NULL)
+    jbyte *bo = both != NULL ? ENV->GetByteArrayElements(env, both, NULL) : NULL;
+    if (a != NULL && c != NULL)
         zColorAdaptive((const uint32_t *)a, (size_t)w, (size_t)h, (size_t)win, (int32_t)minDist,
-                       (int32_t)minLuma, (uint8_t *)d, (uint8_t *)l, (int32_t *)c);
+                       (int32_t)minLuma, (uint8_t *)d, (uint8_t *)l, (int32_t *)c, (uint8_t *)bo);
     if (a != NULL) ENV->ReleaseIntArrayElements(env, argb, a, JNI_ABORT);
     if (d != NULL) ENV->ReleaseByteArrayElements(env, dark, d, 0);
     if (l != NULL) ENV->ReleaseByteArrayElements(env, light, l, 0);
     if (c != NULL) ENV->ReleaseIntArrayElements(env, col, c, JNI_ABORT);
+    if (bo != NULL) ENV->ReleaseByteArrayElements(env, both, bo, 0);
 }
 
 JNIEXPORT void JNICALL

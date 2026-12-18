@@ -245,6 +245,14 @@ class MainActivity : Activity() {
             addView(toggleRow("แก้ 1/l/I", "แก้ตัวอักษรที่ OCR อ่านสลับกันบ่อยในฟอนต์มังงะ", Prefs.fixIL) { Prefs.fixIL = it })
             divider()
             addView(toggleRow("ทิ้งข้อความขยะ", "ตัดผลอ่านที่ไม่ใช่ตัวหนังสือจริง", Prefs.dropGarbage) { Prefs.dropGarbage = it })
+            divider()
+            addView(toggleRow("จับข้อความไล่เฉด/สีล้วน", "ชั้นระยะสีแยกตัวอักษรที่ความเข้มมองไม่เห็น (ตัวหนังสือไล่เฉดบนภาพ)", Prefs.colorLayer) { Prefs.colorLayer = it })
+            divider()
+            addView(toggleRow("แก้ข้อความเอียง", "จัดกลุ่มบรรทัดตามมุมเอียงของแผง/บอลลูนแต่ละกลุ่ม", Prefs.deskew) { Prefs.deskew = it })
+            divider()
+            addView(toggleRow("ลบตัวเดิมไร้รอยต่อ", "เติมพื้นหลังแบบฮาร์มอนิก เนียนบนไล่เฉดและแผงโปร่งแสง", Prefs.seamless) { Prefs.seamless = it })
+            divider()
+            addView(toggleRow("เขียนทับสามมิติ", "เอียงคำแปลตามระนาบข้อความที่เอียง/ลึก (เปอร์สเปกทีฟ)", Prefs.perspective3d) { Prefs.perspective3d = it })
         }
 
         val eraseModes = listOf("text", "box")
@@ -324,7 +332,7 @@ class MainActivity : Activity() {
         val run = OverlayService.running
         tvRun.text = if (run) "● กำลังทำงาน" else "● หยุดอยู่"
         tvRun.setTextColor(if (run) ACCENT else SUB)
-        tvEngine.text = "คอร์ประมวลผล: " + (if (Native.ok) "Zig native (เร็วสุด)" else "Kotlin สำรอง")
+        tvEngine.text = "คอร์ประมวลผล: " + (if (Native.ok) "Zig native ของเราเอง (เร็วสุด)" else "Kotlin สำรอง")
         tvEngine.setTextColor(if (Native.ok) ACCENT else AMBER)
         startBtn.text = if (run) "หยุดการทำงาน" else "เริ่มแปล"
         startBtn.background = ripple(if (run) RED else ACCENT_D, 14)

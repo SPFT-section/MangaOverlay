@@ -13,9 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
@@ -57,19 +55,17 @@ object Ocr {
         textColor = Prefs.textColor,
         tol = Prefs.tol,
         order = Prefs.order,
-        rtl = Prefs.rtl
+        rtl = Prefs.rtl,
+        colorLayer = Prefs.colorLayer,
+        deskew = Prefs.deskew
     )
 
     private fun none() = Found(emptyList(), CompletableDeferred(emptyMap()))
 
-    /**
-     * สแกนทีละภาพ (บัฟเฟอร์ของคอร์ Zig ใช้ร่วมกัน) — เรียกซ้อนกันไม่ได้
-     * จึงใช้ Mutex กัน แทนการถือ lock ข้ามจุด suspend
-     */
-    private val scanGate = Mutex()
-
+    // Buf ของคอร์ Zig มาจากพูลรายขนาดและถือตลอดงานสแกน (คืนใน finally ของ scan)
+    // จึงไม่ต้อง Mutex ครอบทั้งงานอีก — OverlayService ยังคุมลำดับ full/strip ด้วย busy อยู่ดี
     suspend fun run(bmp: Bitmap, scope: CoroutineScope, minTop: Int = 0, exclude: List<Rect> = emptyList()): Found =
-        scanGate.withLock { scan(bmp, scope, minTop, exclude) }
+        scan(bmp, scope, minTop, exclude)
 
     private suspend fun scan(bmp: Bitmap, scope: CoroutineScope, minTop: Int, exclude: List<Rect>): Found {
         val w = bmp.width
@@ -78,20 +74,21 @@ object Ocr {
 
         val px = IntArray(w * h)
         bmp.getPixels(px, 0, w, 0, 0, w, h)
-        val scan = try {
+        val scanned: ScanResult = try {
             withContext(Dispatchers.Default) { Scan.run(px, w, h, opts()) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             return none()
         }
+        try {
 
         // เลือกเฉพาะกล่องที่อยู่ในภาพครบ ไม่ชิดขอบ (ชิดขอบ = ข้อความถูกตัด แปลแล้วผิด)
         var cutB = -1
         var cutT = -1
         val ex = exclude.map { Rect(it) }
         val blocks = ArrayList<Block>()
-        for (b in scan.blocks) {
+        for (b in scanned.blocks) {
             if (b.x0 <= 1 || b.x1 >= w - 1) continue
             if (b.y1 >= h - 2) {
                 cutB = if (cutB < 0) b.y0 else min(cutB, b.y0)
@@ -113,7 +110,7 @@ object Ocr {
             blocks.map { b ->
                 async(Dispatchers.Default) {
                     gate.withPermit {
-                        val rb = Scan.renderBlock(scan, b) ?: return@withPermit null
+                        val rb = Scan.renderBlock(scanned, b) ?: return@withPermit null
                         try {
                             val t = rec.process(InputImage.fromBitmap(rb, 0)).await()
                             val lines = t.textBlocks.flatMap { it.lines }
@@ -174,11 +171,14 @@ object Ocr {
             kept.mapNotNull { (b, text, conf) ->
                 b.text = text
                 b.conf = conf
-                val built = Scan.buildItem(px, w, h, b, text, Prefs.eraseMode, Prefs.eraseR, Prefs.boxPad) ?: return@mapNotNull null
-                Item(built.r, text, built.bg, built.ink, built.patch, built.pad)
+                val built = Scan.buildItem(px, w, h, b, text, Prefs.eraseMode, Prefs.eraseR, Prefs.boxPad, Prefs.seamless) ?: return@mapNotNull null
+                Item(built.r, text, built.bg, built.ink, built.patch, built.pad, built.quadNorm, built.persp)
             }
         }
         return Found(items, tr, cutB, cutT)
+        } finally {
+            Scan.release(scanned)
+        }
     }
 
     /** คีย์เทียบข้อความ (ตัดช่องว่าง/วรรคตอน/ตัวพิมพ์) ใช้ตรวจว่าสองกรอบอ่านได้ข้อความเดียวกัน */
@@ -261,6 +261,12 @@ object Ocr {
         if (alnum == 0 || alnum < 0.5 * t.length) return true
         if (conf < 0.25f) return true
         if (alnum <= 2 && conf < 0.6f) return true
+        // เสียงประกอบแบบยืดตัวอักษร (AAAAAAGH): ตัวอักษรเด่นเกิน 70% และยาวตั้งแต่ 7 ตัว
+        val letters = t.filter { it.isLetter() }
+        if (letters.length >= 7) {
+            val dom = letters.groupingBy { it.lowercaseChar() }.eachCount().values.max()
+            if (dom > 0.70 * letters.length) return true
+        }
         return false
     }
 }

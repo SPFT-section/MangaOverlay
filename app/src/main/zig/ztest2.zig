@@ -119,7 +119,7 @@ fn testColorAdaptive() void {
         }
         nb += 1;
     }
-    z.zColorAdaptive(px, w, h, 25, 48, 14, dark, light, @ptrCast(@alignCast(col)));
+    z.zColorAdaptive(px, w, h, 25, 48, 14, dark, light, @ptrCast(@alignCast(col)), null);
     var hit: usize = 0;
     var tot: usize = 0;
     var fp: usize = 0;

@@ -70,7 +70,7 @@ object Prefs {
 
     /** ความสูงตัวอักษรสูงสุด (% ของความกว้างภาพ) */
     var maxHp: Int
-        get() = sp.getInt("maxhp", 12).coerceIn(5, 40)
+        get() = sp.getInt("maxhp", 20).coerceIn(5, 40)
         set(v) { sp.edit().putInt("maxhp", v.coerceIn(5, 40)).apply() }
 
     var minParts: Int
@@ -148,4 +148,24 @@ object Prefs {
     var rtl: Boolean
         get() = sp.getBoolean("rtl", false)
         set(v) { sp.edit().putBoolean("rtl", v).apply() }
+
+    /** ชั้นระยะสี: จับข้อความไล่เฉด/สีล้วน (โหมด auto) */
+    var colorLayer: Boolean
+        get() = sp.getBoolean("colorlayer", true)
+        set(v) { sp.edit().putBoolean("colorlayer", v).apply() }
+
+    /** แกะข้อความเอียงรายกลุ่ม (deskew) */
+    var deskew: Boolean
+        get() = sp.getBoolean("deskew", true)
+        set(v) { sp.edit().putBoolean("deskew", v).apply() }
+
+    /** เขียนทับไร้รอยต่อแบบฮาร์มอนิก */
+    var seamless: Boolean
+        get() = sp.getBoolean("seamless", true)
+        set(v) { sp.edit().putBoolean("seamless", v).apply() }
+
+    /** เขียนทับสามมิติ: warp คำแปลลงระนาบเอียง/ลึกของข้อความต้นฉบับ */
+    var perspective3d: Boolean
+        get() = sp.getBoolean("persp3d", true)
+        set(v) { sp.edit().putBoolean("persp3d", v).apply() }
 }

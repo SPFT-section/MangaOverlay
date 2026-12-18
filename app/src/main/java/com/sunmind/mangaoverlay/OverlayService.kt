@@ -29,8 +29,10 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import kotlinx.coroutines.*
-import org.opencv.android.OpenCVLoader
 import kotlin.math.abs
+import kotlin.math.floor
+import kotlin.math.sqrt
+import kotlin.math.roundToInt
 import kotlin.math.max
 import kotlin.math.min
 
@@ -102,7 +104,6 @@ class OverlayService : Service() {
         if (i == null) { stopSelf(); return START_NOT_STICKY }
         if (capture != null) return START_NOT_STICKY
         try {
-            if (!OpenCVLoader.initLocal()) toast("โหลด OpenCV ไม่สำเร็จ การติดตามการเลื่อนหน้าอาจไม่ทำงาน")
             Prefs.init(applicationContext)
             Translator.init(applicationContext)
             Translator.onStatus = { m -> main.post { toast(m) } }
@@ -612,7 +613,8 @@ class OverlayService : Service() {
             }
             if (skip) continue
             placed.add(nr)
-            val tv = makeTv(item.bg, item.ink)
+            val persp3 = Prefs.perspective3d && item.persp > 0.10f && item.quadNorm != null
+            val tv = makeTv(item.bg, item.ink, persp3)
             tv.tag = item.text
             applyPatch(tv, item.patch, w.toInt(), h.toInt())
             tv.visibility = View.INVISIBLE   // ยังไม่มีคำแปล: ไม่ให้กล่องเปล่าบังต้นฉบับ
@@ -624,15 +626,15 @@ class OverlayService : Service() {
         // คำแปลเริ่มทำงานตั้งแต่ตอนหากรอบ ส่วนใหญ่จึงเสร็จแล้ว/ใกล้เสร็จตอนมาถึงตรงนี้
         val th = try { f.tr.await() } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyMap<String, String?>() }
         val missing = ArrayList<Pair<TextView, Item>>()
-        val ready = ArrayList<Pair<TextView, String>>()
+        val ready = ArrayList<Triple<TextView, Item, String>>()
         for ((tv, item) in views) {
             val t = th[item.text]
-            if (t.isNullOrBlank()) missing.add(Pair(tv, item)) else ready.add(Pair(tv, t))
+            if (t.isNullOrBlank()) missing.add(Pair(tv, item)) else ready.add(Triple(tv, item, t))
         }
         // คำนวณขนาดตัวอักษรทุกกรอบพร้อมกันนอก main thread แล้ววางทีเดียว
         // whole = สลับทั้งหน้า: ไม่ต้อง fade-in (กรอบเก่าถูกเอาออกในเฟรมเดียวกัน ไม่งั้นเหมือนภาพกระพริบ)
         val fade = !whole
-        val shown = coroutineScope { ready.map { (tv, t) -> async { place(tv, t, fade) } }.awaitAll() }
+        val shown = coroutineScope { ready.map { (tv, item, t) -> async { place(tv, t, fade, item) } }.awaitAll() }
         statDone += shown.count { it }
         // สลับกรอบเก่าออกในเฟรมเดียวกับที่กรอบใหม่ขึ้น ไม่มีช่วงว่างให้เห็นต้นฉบับกะพริบ
         replace?.forEach { container.removeView(it) }
@@ -643,8 +645,8 @@ class OverlayService : Service() {
                 delay(1200)
                 val again = Translator.translate(missing.map { it.second.text }.distinct(), strict = false, force = true)
                 val map = missing.map { it.second.text }.distinct().zip(again).toMap()
-                val fill = missing.mapNotNull { (tv, item) -> map[item.text]?.takeIf { it.isNotBlank() }?.let { Pair(tv, it) } }
-                val got = coroutineScope { fill.map { (tv, t) -> async { place(tv, t, true) } }.awaitAll() }
+                val fill = missing.mapNotNull { (tv, item) -> map[item.text]?.takeIf { it.isNotBlank() }?.let { Triple(tv, item, it) } }
+                val got = coroutineScope { fill.map { (tv, item, t) -> async { place(tv, t, true, item) } }.awaitAll() }
                 statDone += got.count { it }
             }
             // ยังไม่มีคำแปลจริง ๆ -> เอากรอบออกให้เห็นต้นฉบับ
@@ -656,6 +658,102 @@ class OverlayService : Service() {
     private fun report() {
         val pct = if (statTotal == 0) 0 else statDone * 100 / statTotal
         toast("แปลแล้ว $statDone/$statTotal กรอบ ($pct%) • ตัวแปล: ${Translator.engine().ifEmpty { "-" }}")
+    }
+
+    /**
+     * เขียนทับสามมิติ: เรนเดอร์คำแปลไทยลงภาพสี่เหลี่ยม แล้ว warp ผ่าน homography ผกผัน
+     * ให้ตัวอักษรนอนบนระนาบเอียง/ลึกเดียวกับต้นฉบับ แล้วทับลงบนภาพ patch ที่ลบตัวเดิมแล้ว
+     * คืน true ถ้าแสดงผลสำเร็จ (นับเป็นกรอบที่เพิ่งแสดงครั้งแรกเมื่อเดิมไม่ visible)
+     */
+    private suspend fun placePerspective(tv: TextView, item: Item, text: String, fade: Boolean, shownBefore: Boolean): Int {
+        val lp = tv.layoutParams ?: return -1
+        val w = lp.width; val h = lp.height
+        if (w < 16 || h < 16) return -1
+        val q = item.quadNorm ?: return -1
+        fun qlen(a: Int, b: Int): Float {
+            val dx = (q[b * 2] - q[a * 2]) * w; val dy = (q[b * 2 + 1] - q[a * 2 + 1]) * h
+            return sqrt(dx * dx + dy * dy)
+        }
+        val rectW = (((qlen(0, 1) + qlen(3, 2)) / 2f).roundToInt()).coerceAtLeast(16)
+        val rectH = (((qlen(0, 3) + qlen(1, 2)) / 2f).roundToInt()).coerceAtLeast(12)
+        val ink = inkColor(item.bg, item.ink)
+        val warped: Bitmap = withContext(Dispatchers.Default) {
+            val dm = resources.displayMetrics
+            val lo = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 6f, dm)
+            val hi = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, Prefs.maxSp * Prefs.fontScale / 100f, dm)
+            val fontPx = fitPx(text, rectW, rectH, Prefs.bold, lo, hi)
+            val textBmp = Bitmap.createBitmap(rectW, rectH, Bitmap.Config.ARGB_8888)
+            val tc = Canvas(textBmp)
+            val paint = TextPaint(Paint.ANTI_ALIAS_FLAG)
+            paint.textSize = fontPx
+            if (Prefs.bold) paint.typeface = Typeface.DEFAULT_BOLD
+            paint.color = ink
+            if (Prefs.outline) paint.setShadowLayer(3.5f, 0f, 0f, if (luma(ink) < 128) Color.WHITE else Color.BLACK)
+            val layout = StaticLayout.Builder.obtain(text, 0, text.length, paint, rectW - 8)
+                .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                .setBreakStrategy(Layout.BREAK_STRATEGY_BALANCED)
+                .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+                .build()
+            val dxOff = 4f
+            val dyOff = ((rectH - layout.height) / 2).toFloat().coerceAtLeast(0f)
+            tc.save()
+            tc.translate(dxOff, dyOff)
+            layout.draw(tc)
+            tc.restore()
+            val srcPx = IntArray(rectW * rectH)
+            textBmp.getPixels(srcPx, 0, rectW, 0, 0, rectW, rectH)
+            textBmp.recycle()
+            // homography: พิกัด patch (normalize) -> พิกัดภาพตัวอักษร (unit)
+            val unit = floatArrayOf(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f)
+            val hinv = Scan.solveHomography(q, unit)
+            val outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val outPx = IntArray(w * h)
+            for (oy in 0 until h) {
+                val ny = (oy + 0.5) / h
+                for (ox in 0 until w) {
+                    val nx = (ox + 0.5) / w
+                    val (uu, vv) = Scan.applyHomography(hinv, nx, ny)
+                    val sx = uu * rectW - 0.5; val sy = vv * rectH - 0.5
+                    val x0 = floor(sx).toInt(); val y0 = floor(sy).toInt()
+                    val fx = (sx - x0).toFloat(); val fy = (sy - y0).toFloat()
+                    var a = 0f; var r = 0f; var gg = 0f; var bb = 0f
+                    for (dy in 0..1) for (dx in 0..1) {
+                        val px = x0 + dx; val py = y0 + dy
+                        if (px !in 0 until rectW || py !in 0 until rectH) continue
+                        val wt = (if (dx == 0) 1f - fx else fx) * (if (dy == 0) 1f - fy else fy)
+                        if (wt <= 0f) continue
+                        val c = srcPx[py * rectW + px]
+                        a += ((c shr 24) and 255) * wt
+                        r += ((c shr 16) and 255) * wt
+                        gg += ((c shr 8) and 255) * wt
+                        bb += (c and 255) * wt
+                    }
+                    outPx[oy * w + ox] = (a.roundToInt().coerceIn(0, 255) shl 24) or
+                        (r.roundToInt().coerceIn(0, 255) shl 16) or (gg.roundToInt().coerceIn(0, 255) shl 8) or bb.roundToInt().coerceIn(0, 255)
+                }
+            }
+            outBmp.setPixels(outPx, 0, w, 0, 0, w, h)
+            outBmp
+        }
+        if (tv.parent !== container) { warped.recycle(); return -1 }
+        // ทับลงบนภาพพื้นหลังเดิม (patch ที่ลบตัวอักษรแล้ว) แล้วตั้งเป็นพื้นหลังใหม่
+        val bgd = tv.background as? android.graphics.drawable.BitmapDrawable
+        val base = bgd?.bitmap
+        if (base == null) { warped.recycle(); return -1 }
+        val comp = Bitmap.createBitmap(base.width, base.height, Bitmap.Config.ARGB_8888)
+        val cc = Canvas(comp)
+        cc.drawBitmap(base, 0f, 0f, null)
+        cc.drawBitmap(warped, null, Rect(0, 0, comp.width, comp.height), Paint(Paint.FILTER_BITMAP_FLAG))
+        warped.recycle()
+        tv.background = android.graphics.drawable.BitmapDrawable(resources, comp).apply { isFilterBitmap = false }
+        if (base !== comp) base.recycle()
+        tv.text = text
+        if (shownBefore) return 0
+        if (fade) {
+            tv.alpha = 0f; tv.visibility = View.VISIBLE
+            tv.animate().alpha(1f).setDuration(130).start()
+        } else { tv.alpha = 1f; tv.visibility = View.VISIBLE }
+        return 1
     }
 
     /** ขนาดตัวอักษร (px) ใหญ่ที่สุดที่ข้อความพอดีกรอบ w×h — ทำบน thread พื้นหลัง ไม่แตะ View */
@@ -679,11 +777,18 @@ class OverlayService : Service() {
         return lo
     }
 
-    /** ใส่คำแปลลงกรอบ: คำนวณขนาดนอก main thread แล้วค่อยตั้งค่า + fade-in นุ่ม ๆ ; คืน true ถ้ากรอบนี้เพิ่งถูกแสดงครั้งแรก */
-    private suspend fun place(tv: TextView, text: String, fade: Boolean = true): Boolean {
+    /** ใส่คำแปลลงกรอบ: คำนวณขนาดนอก main thread แล้วค่อยตั้งค่า + fade-in นุ่ม ๆ ; คืน true ถ้ากรอบนี้เพิ่งถูกแสดงครั้งแรก
+     *  บล็อกเปอร์สเปกทีฟ (persp>0.10) และเปิดโหมด 3 มิติ: warp คำแปลลงระนาบเดียวกับต้นฉบับแทนข้อความแบน */
+    private suspend fun place(tv: TextView, text: String, fade: Boolean = true, item: Item? = null): Boolean {
         if (tv.parent !== container) return false
         val shown = tv.visibility == View.VISIBLE
         if (shown && tv.text.toString() == text) return false
+        if (item != null && Prefs.perspective3d && item.persp > 0.10f && item.quadNorm != null) {
+            val pr = placePerspective(tv, item, text, fade, shown)
+            if (pr >= 0) return pr == 1
+            // warp ไม่สำเร็จ -> คืนสีข้อความปกติแล้วตกไปวางแบบแบนด้านล่าง
+            tv.setTextColor(inkColor(item.bg, item.ink))
+        }
         val lp = tv.layoutParams; val w = lp.width; val h = lp.height; val bold = Prefs.bold
         val dm = resources.displayMetrics
         val lo = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 6f, dm)
@@ -697,20 +802,24 @@ class OverlayService : Service() {
             tv.alpha = 0f; tv.visibility = View.VISIBLE
             tv.animate().alpha(1f).setDuration(130).start()
         } else { tv.alpha = 1f; tv.visibility = View.VISIBLE }
-        return true
+        return 1
     }
 
     private fun luma(c: Int) = 0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c)
+
+    private fun inkColor(bg: Int, ink: Int): Int {
+        val il = luma(ink); val bl = luma(bg)
+        return if (abs(il - bl) < 45) (if (bl > 140) Color.BLACK else Color.WHITE) else ink
+    }
 
     /**
      * พื้นหลัง: ถ้ามี patch (ภาพที่ลบตัวอักษรเดิมแล้ว) ใช้ภาพนั้น ไม่งั้นใช้สีพื้นทึบ bg
      * สีตัวอักษรใช้สีเดิมของต้นฉบับ + ขอบสีตรงข้าม เพื่อให้หน้าตาเหมือนหนังสือและอ่านง่ายบนพื้นลายการ์ตูน
      */
-    private fun makeTv(bg: Int, ink: Int = 0) = TextView(this).apply {
+    private fun makeTv(bg: Int, ink: Int = 0, persp3: Boolean = false) = TextView(this).apply {
         gravity = Gravity.CENTER; setPadding(4, 2, 4, 2)
-        val il = luma(ink); val bl = luma(bg)
-        val tc = if (abs(il - bl) < 45) (if (bl > 140) Color.BLACK else Color.WHITE) else ink
-        setTextColor(tc)
+        val tc = inkColor(bg, ink)
+        setTextColor(if (persp3) Color.TRANSPARENT else tc)
         if (Prefs.outline) setShadowLayer(3.5f, 0f, 0f, if (luma(tc) < 128) Color.WHITE else Color.BLACK)
         background = GradientDrawable().apply { setColor(Color.rgb(Color.red(bg), Color.green(bg), Color.blue(bg))); cornerRadius = 10f }
         breakStrategy = Layout.BREAK_STRATEGY_BALANCED       // ตัดบรรทัดให้สมดุลเหมือนในกรอบคำพูด

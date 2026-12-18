@@ -1,128 +1,212 @@
 package com.sunmind.mangaoverlay
 
 import android.graphics.Rect
-import org.opencv.calib3d.Calib3d
-import org.opencv.core.*
-import org.opencv.imgproc.Imgproc
-import org.opencv.video.Video
 import kotlin.math.abs
 import kotlin.math.hypot
-import kotlin.math.max
-import kotlin.math.min
+import kotlin.math.sqrt
 
 /** ผลการตามหนึ่งเฟรม: เลื่อน (tx,ty) พิกเซลจริงบนหน้าจอ, สเกล s, ok=ตามได้, still=หน้าจอนิ่ง */
 class Step(val s: Float, val tx: Float, val ty: Float, val ok: Boolean, val still: Boolean = false)
 
 /**
- * ตามการเลื่อนหน้าจอ: Lucas-Kanade + มัธยฐานของเวกเตอร์เลื่อน (แบบเลื่อนอย่างเดียว ทนทานกว่า similarity ที่สเกล/มุมเพี้ยนสะสม)
- * -> ถ้าไม่พอ ลอง similarity (กรณีซูม) -> ถ้ายังไม่พอ ใช้ phase correlation (ทนหน้าที่เส้นน้อย/พื้นขาว)
- * ตามไม่ได้ = ไม่ขยับ "เฟรมอ้างอิง" ครั้งต่อไปจึงเทียบข้ามช่วงที่ตามไม่ได้ และได้ระยะเลื่อนที่ขาดไปกลับมาครบ
+ * ตามการเลื่อนหน้าจอแบบเขียนเองทั้งหมด (เลิกใช้ OpenCV):
+ * จุดกริดความละเอียดคงที่ -> จับคู่แพตช์ SAD หยาบ->ละเอียดในคอร์ Zig -> มัธยฐาน+inlier แบบเดิม
+ * ไม่พอก็ลองรอบแพตช์ใหญ่ (หน้าจอพื้นเรียบ/ขาว) ก่อนยอมหลงแบบเดิม
+ * การซูม (similarity) ไม่รองรับในรอบนี้: หลง -> full() สแกนใหม่ตามทางเดิม
  */
 class Tracker(private val sw: Int, private val sh: Int) {
-    private var prev: Mat? = null
+    private var prev: ByteArray? = null
     private var gap = 0
-    private val hann = Mat()
+    private val cxA = IntArray(MAXP)
+    private val cyA = IntArray(MAXP)
+    private val dxA = IntArray(MAXP)
+    private val dyA = IntArray(MAXP)
 
-    init { Imgproc.createHanningWindow(hann, Size(sw.toDouble(), sh.toDouble()), CvType.CV_32F) }
+    companion object {
+        private const val MAXP = 256
+    }
 
-    // reset() ถูกเรียกจาก main thread ขณะ step() รันบน thread ของ Capture -> ต้องล็อก ไม่งั้น Mat ถูก release ซ้อน (native crash)
-    @Synchronized fun reset() { prev?.release(); prev = null; gap = 0 }
+    @Synchronized fun reset() { prev = null; gap = 0 }
 
-    private fun detect(g: Mat, m: Mat, pts: MatOfPoint) = Imgproc.goodFeaturesToTrack(g, pts, 300, 0.004, 5.0, m)
+    /** คัดจุดกริดในเฟรมก่อนหน้า: ข้ามกรอบโอเวอร์เลย์และแพตช์ที่เรียบเกิน (stddev ต่ำ) */
+    private fun buildPoints(p: ByteArray, mask: List<Rect>, cols: Int, rows: Int, margin: Int, patchR: Int, minStd: Double): Int {
+        var n = 0
+        val iw = sw - margin * 2
+        val ih = sh - margin * 2
+        if (iw <= 0 || ih <= 0) return 0
+        for (gy in 0 until rows) {
+            val y = margin + (if (rows == 1) ih / 2 else gy * ih / (rows - 1))
+            for (gx in 0 until cols) {
+                val x = margin + (if (cols == 1) iw / 2 else gx * iw / (cols - 1))
+                if (n >= MAXP) return n
+                // จุดในกรอบโอเวอร์เลย์ (แปลงพิกัดจอเต็ม -> พิกัดย่อ Q) ข้าม
+                var inside = false
+                for (r in mask) {
+                    if (x * Q >= r.left - 12 && x * Q <= r.right + 12 && y * Q >= r.top - 12 && y * Q <= r.bottom + 12) { inside = true; break }
+                }
+                if (inside) continue
+                // stddev ของแพตช์ (ก้าว 2)
+                var sum = 0.0
+                var nn = 0
+                var oy = -patchR
+                while (oy <= patchR) {
+                    val row = (y + oy) * sw + x - patchR
+                    var ox = 0
+                    while (ox <= patchR * 2) {
+                        sum += (p[row + ox].toInt() and 255)
+                        nn++
+                        ox += 2
+                    }
+                    oy += 2
+                }
+                if (nn == 0) continue
+                val mean = sum / nn
+                var varSum = 0.0
+                oy = -patchR
+                while (oy <= patchR) {
+                    val row = (y + oy) * sw + x - patchR
+                    var ox = 0
+                    while (ox <= patchR * 2) {
+                        val d = (p[row + ox].toInt() and 255) - mean
+                        varSum += d * d
+                        ox += 2
+                    }
+                    oy += 2
+                }
+                if (sqrt(varSum / nn) < minStd) continue
+                cxA[n] = x; cyA[n] = y; n++
+            }
+        }
+        return n
+    }
 
-    /** นอกกรอบโอเวอร์เลย์ ภาพแทบไม่เปลี่ยน = หน้าจอนิ่ง */
-    private fun still(p: Mat, cur: Mat, m: Mat): Boolean {
-        val d = Mat()
-        return try { Core.absdiff(p, cur, d); Core.mean(d, m).`val`[0] < 0.6 } finally { d.release() }
+    private fun stillCheck(p: ByteArray, cur: ByteArray, mask: List<Rect>): Boolean {
+        var sum = 0.0
+        var cnt = 0
+        var y = 0
+        while (y < sh) {
+            var x = 0
+            while (x < sw) {
+                var inside = false
+                for (r in mask) {
+                    if (x * Q >= r.left - 8 && x * Q <= r.right + 8 && y * Q >= r.top - 8 && y * Q <= r.bottom + 8) { inside = true; break }
+                }
+                if (!inside) {
+                    val i = y * sw + x
+                    sum += abs((p[i].toInt() and 255) - (cur[i].toInt() and 255))
+                    cnt++
+                }
+                x += 3
+            }
+            y += 3
+        }
+        return cnt > 0 && sum / cnt < 0.6
+    }
+
+    private fun medianOf(a: IntArray, n: Int): Double {
+        val v = DoubleArray(n) { a[it].toDouble() }
+        v.sort()
+        return v[n / 2]
+    }
+
+    /** จับคู่ด้วยคอร์ native (หรือ Kotlin สำรองเมื่อไม่มี .so) แล้วตัดสินด้วยมัธยฐาน/inlier แบบเดิม */
+    private fun trackWith(p: ByteArray, cur: ByteArray, nPts: Int, patchR: Int, search: Int): Step? {
+        if (nPts < 5) return null
+        if (Native.ok) {
+            Native.trackStep(p, cur, sw, sh, cxA, cyA, nPts, patchR, search, dxA, dyA)
+        } else {
+            trackKotlin(p, cur, nPts, patchR, search)
+        }
+        val mx = medianOf(dxA, nPts)
+        val my = medianOf(dyA, nPts)
+        var cnt = 0
+        var sx = 0.0
+        var sy = 0.0
+        for (i in 0 until nPts) {
+            val ddx = dxA[i] - mx
+            val ddy = dyA[i] - my
+            if (hypot(ddx, ddy) < 1.2) { cnt++; sx += dxA[i]; sy += dyA[i] }
+        }
+        if (cnt < 5 || cnt < 0.55 * nPts) return null
+        return Step(1f, (sx / cnt * Q).toFloat(), (sy / cnt * Q).toFloat(), true)
+    }
+
+    /** สำรอง Kotlin ล้วนของ zTrackStep (หยาบก้าว 4 แล้วละเอียด ±4, สุ่มแพตช์ก้าว 2) */
+    private fun trackKotlin(p: ByteArray, cur: ByteArray, nPts: Int, pr: Int, search: Int) {
+        fun sad(px: Int, py: Int, dx: Int, dy: Int, limit: Int): Int {
+            var s = 0
+            var oy = -pr
+            while (oy <= pr) {
+                val rp = (py + oy) * sw + px - pr
+                val rc = (py + dy + oy) * sw + px + dx - pr
+                var ox = 0
+                while (ox <= pr * 2) {
+                    s += abs((p[rp + ox].toInt() and 255) - (cur[rc + ox].toInt() and 255))
+                    if (s >= limit) return s
+                    ox += 2
+                }
+                oy += 2
+            }
+            return s
+        }
+        for (i in 0 until nPts) {
+            val px = cxA[i]; val py = cyA[i]
+            var best = Int.MAX_VALUE; var bx = 0; var by = 0
+            var dy = -search
+            while (dy <= search) {
+                var dx = -search
+                while (dx <= search) {
+                    val s = sad(px, py, dx, dy, best)
+                    if (s < best) { best = s; bx = dx; by = dy }
+                    dx += 4
+                }
+                dy += 4
+            }
+            var dy2 = by - 4
+            while (dy2 <= by + 4) {
+                var dx2 = bx - 4
+                while (dx2 <= bx + 4) {
+                    val nx = px + dx2; val ny = py + dy2
+                    if (nx - pr >= 0 && ny - pr >= 0 && nx + pr < sw && ny + pr < sh) {
+                        val s = sad(px, py, dx2, dy2, best)
+                        if (s < best) { best = s; bx = dx2; by = dy2 }
+                    }
+                    dx2++
+                }
+                dy2++
+            }
+            dxA[i] = bx; dyA[i] = by
+        }
     }
 
     @Synchronized
     fun step(g: ByteArray, mask: List<Rect>): Step? {
         if (g.size < sw * sh) return null
-        val cur = Mat(sh, sw, CvType.CV_8UC1); cur.put(0, 0, g)
-        Imgproc.GaussianBlur(cur, cur, Size(3.0, 3.0), 0.0)
+        val cur = g
         val p = prev
         if (p == null) { prev = cur; return null }
-        val base = Mat(sh, sw, CvType.CV_8UC1, Scalar(255.0))
-        Imgproc.rectangle(base, Point(0.0, 0.0), Point(sw.toDouble(), sh * 0.04), Scalar(0.0), -1)
-        Imgproc.rectangle(base, Point(0.0, sh * 0.95), Point(sw.toDouble(), sh.toDouble()), Scalar(0.0), -1)
-        val m = base.clone()
         var res: Step? = null
         try {
-            for (r in mask) Imgproc.rectangle(m, Point(r.left.toDouble() / Q, r.top.toDouble() / Q),
-                Point(r.right.toDouble() / Q, r.bottom.toDouble() / Q), Scalar(0.0), -1)
-            if (still(p, cur, m)) { res = Step(1f, 0f, 0f, true, true) }
-            else {
-                res = lkTranslate(p, cur, m, base) ?: lkSimilarity(p, cur, m, base) ?: phase(p, cur)
+            if (stillCheck(p, cur, mask)) {
+                res = Step(1f, 0f, 0f, true, true)
+            } else {
+                val n1 = buildPoints(p, mask, 12, 16, 34, 8, 7.0)
+                res = trackWith(p, cur, n1, 8, 24)
+                if (res == null) {
+                    // หน้าพื้นเรียบ/ขาว: ลองแพตช์ใหญ่ค้นกว้างอีกครั้ง
+                    val n2 = buildPoints(p, mask, 6, 4, 48, 18, 3.0)
+                    res = trackWith(p, cur, n2, 18, 32)
+                }
             }
-        } catch (e: Exception) { res = null }
-        finally { base.release(); m.release() }
-        if (res != null && res.ok) { p.release(); prev = cur; gap = 0 }
+        } catch (e: Exception) {
+            res = null
+        }
+        if (res != null && res.ok) { prev = cur; gap = 0 }
         else {
-            // ตามไม่ได้: เก็บเฟรมอ้างอิงเดิมไว้เทียบข้ามช่องว่าง (สูงสุด 12 เฟรม แล้วค่อยยอมเลื่อนไปเฟรมใหม่)
-            if (++gap > 12) { p.release(); prev = cur; gap = 0 } else cur.release()
+            // ตามไม่ได้: เก็บเฟรมอ้างอิงเดิมไว้เทียบข้ามช่วง (สูงสุด 12 เฟรม) แบบเดิม
+            if (++gap > 12) { prev = cur; gap = 0 }
         }
         return res ?: Step(1f, 0f, 0f, false)
-    }
-
-    private class Flow(val a: List<Point>, val b: List<Point>)
-
-    private fun flow(p: Mat, cur: Mat, m: Mat, base: Mat): Flow? {
-        val pts = MatOfPoint(); val p0 = MatOfPoint2f(); val p1 = MatOfPoint2f()
-        val st = MatOfByte(); val er = MatOfFloat()
-        try {
-            detect(p, m, pts)
-            if (pts.rows() < 8) detect(p, base, pts) // หน้าขาวจุดน้อย: ยอมใช้จุดบนข้อความไทยด้วย
-            if (pts.rows() < 5) return null
-            pts.convertTo(p0, CvType.CV_32FC2)
-            Video.calcOpticalFlowPyrLK(p, cur, p0, p1, st, er, Size(21.0, 21.0), 4)
-            val a0 = p0.toArray(); val a1 = p1.toArray(); val okf = st.toArray()
-            val la = ArrayList<Point>(); val lb = ArrayList<Point>()
-            for (i in okf.indices) if (okf[i].toInt() == 1) { la.add(a0[i]); lb.add(a1[i]) }
-            return if (la.size < 5) null else Flow(la, lb)
-        } finally { pts.release(); p0.release(); p1.release(); st.release(); er.release() }
-    }
-
-    private fun median(v: DoubleArray): Double { v.sort(); return if (v.size % 2 == 1) v[v.size / 2] else (v[v.size / 2 - 1] + v[v.size / 2]) / 2 }
-
-    private fun lkTranslate(p: Mat, cur: Mat, m: Mat, base: Mat): Step? {
-        val f = flow(p, cur, m, base) ?: return null
-        val n = f.a.size
-        val dx = DoubleArray(n) { f.b[it].x - f.a[it].x }; val dy = DoubleArray(n) { f.b[it].y - f.a[it].y }
-        val mx = median(dx.copyOf()); val my = median(dy.copyOf())
-        var cnt = 0; var sx = 0.0; var sy = 0.0
-        for (i in 0 until n) if (hypot(dx[i] - mx, dy[i] - my) < 1.2) { cnt++; sx += dx[i]; sy += dy[i] }
-        if (cnt < 5 || cnt < 0.55 * n) return null
-        return Step(1f, (sx / cnt * Q).toFloat(), (sy / cnt * Q).toFloat(), true)
-    }
-
-    /** เผื่อผู้ใช้ซูมหน้า: similarity (สเกล+เลื่อน) */
-    private fun lkSimilarity(p: Mat, cur: Mat, m: Mat, base: Mat): Step? {
-        val f = flow(p, cur, m, base) ?: return null
-        val A = MatOfPoint2f(); A.fromList(f.a)
-        val B = MatOfPoint2f(); B.fromList(f.b)
-        val inl = Mat()
-        var mm: Mat? = null
-        try {
-            mm = Calib3d.estimateAffinePartial2D(A, B, inl, Calib3d.RANSAC, 2.0)
-            if (mm.empty()) return null
-            val n = Core.countNonZero(inl)
-            val s = hypot(mm.get(0, 0)[0], mm.get(1, 0)[0]).toFloat()
-            if (!(n >= 6 && n >= f.a.size * 0.45 && s in 0.6f..1.6f)) return null
-            return Step(s, (mm.get(0, 2)[0] * Q).toFloat(), (mm.get(1, 2)[0] * Q).toFloat(), true)
-        } finally { A.release(); B.release(); inl.release(); mm?.release() }
-    }
-
-    /** ใช้เมื่อจุดเด่นน้อย: ทั้งเฟรมเลื่อนตามกัน (โอเวอร์เลย์เลื่อนไปกับหน้าอยู่แล้ว จึงไม่รบกวน) */
-    private fun phase(p: Mat, cur: Mat): Step? {
-        val a = Mat(); val b = Mat()
-        try {
-            p.convertTo(a, CvType.CV_32F); cur.convertTo(b, CvType.CV_32F)
-            val resp = DoubleArray(1)
-            val sh = Imgproc.phaseCorrelate(a, b, hann, resp)
-            if (resp[0] < 0.15) return null
-            return Step(1f, (sh.x * Q).toFloat(), (sh.y * Q).toFloat(), true)
-        } finally { a.release(); b.release() }
     }
 }
 
@@ -140,7 +224,7 @@ class PoseKeeper {
     private var s = 1f; private var tx = 0f; private var ty = 0f; private var acc = 0f
     private var vx = 0f; private var vy = 0f
     private var epoch = 0
-    private var tGood = 0L      // เวลา (ns) ของเฟรมล่าสุดที่ตามได้
+    private var tGood = 0L
     private var tLast = 0L
     private var failSince = 0L
     private var lost = false
@@ -169,7 +253,6 @@ class PoseKeeper {
             if (failSince == 0L) failSince = ts
             moved = true
             vx *= 0.8f; vy *= 0.8f
-            // ตามไม่ได้ต่อเนื่องเกิน 350 ms = หลงตำแหน่งจริง ต้องสแกนใหม่
             if ((ts - failSince) / 1_000_000L > 350) lost = true
         }
         tLast = ts

@@ -577,13 +577,15 @@ pub export fn zColorAdaptive(
     win: usize,
     minDist: i32,
     minLuma: i32,
-    dark: [*]u8,
-    light: [*]u8,
+    dark: ?[*]u8,
+    light: ?[*]u8,
     col: [*]i32,
+    merged: ?[*]u8,
 ) void {
     const n = w * h;
-    @memset(dark[0..n], 0);
-    @memset(light[0..n], 0);
+    if (dark) |d| @memset(d[0..n], 0);
+    if (light) |l| @memset(l[0..n], 0);
+    if (merged) |mm| @memset(mm[0..n], 0);
     @memset(col[0 .. 3 * w], 0);
     const colR = col;
     const colG = col + w;
@@ -651,7 +653,13 @@ pub export fn zColorAdaptive(
                 const ld = lp - lm;
                 const ald = if (ld < 0) -ld else ld;
                 if (ald > minLuma or dist2 > d2strong) {
-                    if (lp < lm) dark[i] = 1 else light[i] = 1;
+                    if (merged) |mm| {
+                        mm[i] = 1;
+                    } else if (lp < lm) {
+                        if (dark) |d| d[i] = 1;
+                    } else {
+                        if (light) |l| l[i] = 1;
+                    }
                 }
             }
             i += 1;

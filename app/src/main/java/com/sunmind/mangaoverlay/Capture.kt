@@ -44,6 +44,12 @@ class Capture(proj: MediaProjection, val w: Int, val h: Int, dpi: Int, private v
     private fun gray(img: Image): ByteArray {
         val p = img.planes[0]; val b = p.buffer; val rs = p.rowStride; val ps = p.pixelStride
         val sw = w / Q; val sh = h / Q; val out = ByteArray(sw * sh)
+        if (Native.ok && b.isDirect) {
+            try {
+                Native.grayDown(b, rs, ps, w, h, Q, out, sw, sh)
+                return out
+            } catch (e: Exception) { /* ตกไปใช้ Kotlin ด้านล่าง */ }
+        }
         val last = b.limit() - 1
         for (y in 0 until sh) {
             val r0 = y * Q * rs

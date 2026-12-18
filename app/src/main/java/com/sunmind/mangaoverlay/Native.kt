@@ -45,7 +45,7 @@ object Native {
     /** หน้ากากระยะสีเฉพาะที่: col = IntArray(3*w) ผลรวม RGB รายคอลัมน์ (scratch จาก Buf) */
     external fun colorAdaptive(
         argb: IntArray, w: Int, h: Int, win: Int, minDist: Int, minLuma: Int,
-        dark: ByteArray, light: ByteArray, col: IntArray
+        dark: ByteArray?, light: ByteArray?, col: IntArray, both: ByteArray?
     )
 
     /** เติมลบแบบฮาร์มอนิก: acc/acc2 = FloatArray(3n) สลับบัฟเฟอร์, dil = ByteArray(n), run = IntArray(w) */
@@ -78,6 +78,8 @@ object Native {
         val light = ByteArray(n)
         val labelsA = IntArray(n)
         val labelsB = IntArray(n)
+        val labelsC = IntArray(n)
+        val maskC = ByteArray(n)
         val cclN = ((w + 1) shr 1) * ((h + 1) shr 1) + 2
         val parent = IntArray(cclN)
         val ids = IntArray(cclN)

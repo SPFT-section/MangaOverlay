@@ -29,11 +29,19 @@ class Comp(
     var y1: Int,
     var w: Int = 0,
     var h: Int = 0
-)
+) {
+    /** ตัวอักษรขนาดจอแสดง (ใหญ่กว่า maxH ปกติ) — มาจากชั้น big ของ classify */
+    var big: Boolean = false
+    /** กรอบในเฟรมที่หมุนตามมุมของกลุ่ม (ru0,rv0)-(ru1,rv1) ใช้ตอนจัดกลุ่มบรรทัดเอียง */
+    var ru0: Int = 0; var rv0: Int = 0; var ru1: Int = 0; var rv1: Int = 0
+}
 
 class Layer(val mask: ByteArray, val labels: IntArray, val count: Int, val src: IntArray)
 
-class GlyphSet(val glyphs: MutableList<Comp>, val marks: MutableList<Comp>)
+class GlyphSet(
+    val glyphs: MutableList<Comp>, val marks: MutableList<Comp>,
+    val big: MutableList<Comp> = ArrayList()
+)
 
 class Line(
     var pol: String,
@@ -45,7 +53,11 @@ class Line(
     var y1: Int,
     var h: Int,
     val layer: Layer
-)
+) {
+    /** มุมเอียงของบรรทัด (องศา, 0 = แนวนอน) และกรอบในเฟรมหมุน (u,v) */
+    var angleDeg: Float = 0f
+    var u0: Int = 0; var v0: Int = 0; var u1: Int = 0; var v1: Int = 0
+}
 
 class Block(
     var pol: String,
@@ -58,9 +70,18 @@ class Block(
 ) {
     var text: String = ""
     var conf: Float = -1f
+    /** มุมเอียงหลักของบล็อก (องศา) */
+    var angleDeg: Float = 0f
+    /** แท็กสามมิติ: มุมสี่เหลี่ยมมุมฉากของระนาบข้อความ TL,TR,BR,BL ในพิกัดภาพ (8 ค่า) หรือ null */
+    var quad: FloatArray? = null
+    /** คะแนนเปอร์สเปกทีฟ: อัตราส่วนด้านตรงข้ามต่างกันมากสุด (0 = สี่เหลี่ยมผืนผ้าเป๊ะ) */
+    var persp: Float = 0f
 }
 
-class ScanResult(val gray: ByteArray, val w: Int, val h: Int, val blocks: List<Block>)
+class ScanResult(val gray: ByteArray, val w: Int, val h: Int, val blocks: List<Block>) {
+    /** Buf ที่ถือระหว่างใช้ผลนี้อยู่ (labels/mask ชี้เข้า Buf) — ต้องคืนพูลหลังใช้เสร็จ */
+    var buf: Native.Buf? = null
+}
 
 data class ScanOpts(
     val polarity: String = "both",
@@ -81,78 +102,88 @@ data class ScanOpts(
     val lineGap: Double = 1.2,
     val blockGap: Double = 1.5,
     val order: String = "rows",
-    val rtl: Boolean = true
+    val rtl: Boolean = true,
+    /** ชั้นจับข้อความด้วยระยะสี (ไล่เฉด/สีล้วน) ในโหมด auto */
+    val colorLayer: Boolean = true,
+    /** จัดกลุ่ม/แกะข้อความเอียง (deskew) รายกลุ่มใกล้เคียง */
+    val deskew: Boolean = true
 )
 
-/** ภาพกรอบที่ลบตัวอักษรเดิมแล้ว + ตำแหน่ง/สีที่ใช้วางคำแปล */
-class Built(val r: Rect, val text: String, val bg: Int, val ink: Int, val patch: Bitmap?, val pad: Int)
+/** ภาพกรอบที่ลบตัวอักษรเดิมแล้ว + ตำแหน่ง/สีที่ใช้วางคำแปล + แท็กสามมิติ (quad normalize เทียบกรอบ patch) */
+class Built(
+    val r: Rect, val text: String, val bg: Int, val ink: Int, val patch: Bitmap?, val pad: Int,
+    val quadNorm: FloatArray? = null, val persp: Float = 0f
+)
 
 object Scan {
     // ---------------------------------------------------------------- entry
+    /** คืนผลพร้อม Buf ที่ถือไว้ใน ScanResult.buf — ผู้เรียกต้อง Scan.release(result) เมื่อใช้ layer เสร็จ */
     fun run(px: IntArray, w: Int, h: Int, o: ScanOpts): ScanResult = analyze(px, w, h, o)
+
+    fun release(r: ScanResult) {
+        r.buf?.let { Native.Pool.release(it) }
+        r.buf = null
+    }
 
     private fun analyze(px: IntArray, w: Int, h: Int, o: ScanOpts): ScanResult {
         val gray = toGray(px)
         val maxH = max(o.minH * 3, (w * o.maxHp / 100.0).roundToInt())
         var src = px
-        val masks = HashMap<String, ByteArray>()
-        val pols: List<String>
-        val buf = if (Native.ok) Native.buf(w, h) else null
+        val buf = if (Native.ok) Native.Pool.acquire(w, h) else null
+        try {
+            // รายการเตรียมไว้ก่อน: (ขั้วสี, หน้ากาก, label map, ชุดตัวอักษร) — dropHoles ต้องเห็นทุกชุดก่อนจัดบรรทัด
+            class Prep(val pol: String, val mask: ByteArray, val labels: IntArray, val count: Int, val set: GlyphSet)
+            val preps = ArrayList<Prep>()
 
-        if (o.polarity == "color") {
-            pols = listOf("color")
-            if (o.repair) {
-                val darkT = if (o.autoDark) autoDarkThreshold(px, gray, w, h, o.textColor, o.tol, o.minH, maxH) ?: o.darkT else o.darkT
-                // ลบเส้นเข้มทับได้เฉพาะเมื่อตัวอักษรสว่างกว่าเส้นชัดเจน
-                if (luma(o.textColor) >= darkT + 60) {
-                    src = inpaintDarkLines(px, w, h, darkT, o.maxGap, o.repairDir, gray)
+            fun prep(pol: String, mask: ByteArray, labels: IntArray) {
+                val cc = connectedComponents(mask, w, h, pol, labels, buf)
+                preps.add(Prep(pol, mask, cc.labels, cc.comps.size, classify(cc.comps, o.minH, maxH, w)))
+            }
+
+            if (o.polarity == "color") {
+                if (o.repair) {
+                    val darkT = if (o.autoDark) autoDarkThreshold(px, gray, w, h, o.textColor, o.tol, o.minH, maxH, buf) ?: o.darkT else o.darkT
+                    // ลบเส้นเข้มทับได้เฉพาะเมื่อตัวอักษรสว่างกว่าเส้นชัดเจน
+                    if (luma(o.textColor) >= darkT + 60) {
+                        src = inpaintDarkLines(px, w, h, darkT, o.maxGap, o.repairDir, gray)
+                    }
+                }
+                prep("color", colorMask(src, w * h, o.textColor, o.tol), buf?.labelsA ?: IntArray(w * h))
+            } else {
+                val win = max(25, (w / 24.0).roundToInt()) or 1
+                val want = if (o.polarity == "dark" || o.polarity == "light") o.polarity else null
+                val m = adaptiveMasks(gray, w, h, win, o.k, 12, want, buf)
+                var slot = 0
+                if (want != "light" && m.first != null) {
+                    prep("dark", m.first!!, if (buf != null) buf!!.labelsA else IntArray(w * h)); slot++
+                }
+                if (want != "dark" && m.second != null) {
+                    prep("light", m.second!!, if (buf != null) (if (slot == 0) buf!!.labelsA else buf!!.labelsB) else IntArray(w * h)); slot++
+                }
+                // ชั้นระยะสี (ข้อความไล่เฉด/สีล้วนที่ luma มองไม่เห็น) — เฉพาะโหมด auto
+                if (want == null && o.colorLayer) {
+                    val cm = colorAdaptiveMasks(px, w, h, win, buf)
+                    prep("colorA", cm, buf?.labelsC ?: IntArray(w * h))
                 }
             }
-            masks["color"] = colorMask(src, w * h, o.textColor, o.tol)
-        } else {
-            val win = max(25, (w / 24.0).roundToInt()) or 1
-            val want = if (o.polarity == "dark" || o.polarity == "light") o.polarity else null
-            val m = adaptiveMasks(gray, w, h, win, o.k, 12, want)
-            pols = when (o.polarity) {
-                "dark" -> listOf("dark")
-                "light" -> listOf("light")
-                else -> listOf("dark", "light")
-            }
-            if (pols.contains("dark") && m.first != null) masks["dark"] = m.first!!
-            if (pols.contains("light") && m.second != null) masks["light"] = m.second!!
-        }
+            dropHoles(preps.map { it.set })
 
-        val layers = HashMap<String, Layer>()
-        val sets = ArrayList<GlyphSet>()
-        var slot = 0
-        for (pol in pols) {
-            val mask = masks[pol] ?: continue
-            // แต่ละขั้วสีใช้ label map ของตัวเอง เพราะถูกอ้างถึงพร้อมกันตอนรวมบรรทัด
-            val labels = when {
-                buf == null -> IntArray(w * h)
-                slot == 0 -> buf.labelsA
-                else -> buf.labelsB
+            var lines: MutableList<Line> = ArrayList()
+            for (p in preps) {
+                val layer = Layer(p.mask, p.labels, p.count, src)
+                lines.addAll(buildLines(p.set, p.pol, maxH, o.lineGap, layer, o.deskew))
             }
-            slot++
-            val cc = connectedComponents(mask, w, h, pol, labels)
-            layers[pol] = Layer(mask, cc.labels, cc.comps.size, src)
-            sets.add(classify(cc.comps, o.minH, maxH))
+            lines = lines.filter { it.glyphs.size + it.marks.size >= o.minParts }.toMutableList()
+            lines = resolvePolarity(lines).toMutableList()
+            if (o.validate) lines = validateLines(lines, gray, w, h, o.minInk).toMutableList()
+            if (o.denoise) lines = denoiseLines(lines).toMutableList()
+            val blocks = dedupeBlocks(readingOrder(buildBlocks(lines, o.blockGap), o.order, o.rtl))
+            for (b in blocks) tagQuad(b)
+            return ScanResult(gray, w, h, blocks).also { it.buf = buf }
+        } catch (t: Throwable) {
+            buf?.let { Native.Pool.release(it) }
+            throw t
         }
-        dropHoles(sets)
-
-        var lines: MutableList<Line> = ArrayList()
-        for (i in pols.indices) {
-            val pol = pols[i]
-            val layer = layers[pol] ?: continue
-            val set = sets.getOrNull(i) ?: continue
-            lines.addAll(buildLines(set, pol, maxH, o.lineGap, layer))
-        }
-        lines = lines.filter { it.glyphs.size + it.marks.size >= o.minParts }.toMutableList()
-        lines = resolvePolarity(lines).toMutableList()
-        if (o.validate) lines = validateLines(lines, gray, w, h, o.minInk).toMutableList()
-        if (o.denoise) lines = denoiseLines(lines).toMutableList()
-        val blocks = dedupeBlocks(readingOrder(buildBlocks(lines, o.blockGap), o.order, o.rtl))
-        return ScanResult(gray, w, h, blocks)
     }
 
     // ---------------------------------------------------------------- pixels
@@ -169,11 +200,11 @@ object Scan {
     fun luma(c: Int): Double = (((c shr 16) and 255) * 299 + ((c shr 8) and 255) * 587 + (c and 255) * 114) / 1000.0
 
     /** Sauvola แบบเลื่อนหน้าต่าง เก็บผลรวม O(width) : ได้ทั้งตัวเข้มและตัวสว่างในรอบเดียว */
-    private fun adaptiveMasks(gray: ByteArray, w: Int, h: Int, win: Int, k: Double, minContrast: Int, want: String?): Pair<ByteArray?, ByteArray?> {
+    private fun adaptiveMasks(gray: ByteArray, w: Int, h: Int, win: Int, k: Double, minContrast: Int, want: String?, buf: Native.Buf?): Pair<ByteArray?, ByteArray?> {
         val wantD = want != "light"
         val wantL = want != "dark"
-        if (Native.ok) {
-            val b = Native.buf(w, h)
+        if (Native.ok && buf != null) {
+            val b = buf
             val d = if (wantD) b.dark else null
             val l = if (wantL) b.light else null
             Native.adaptive(gray, w, h, win, k, minContrast, wantD, wantL, d, l, b.col)
@@ -251,9 +282,9 @@ object Scan {
     /** connected components 8 ทิศ แบบ two-pass union-find (label เรียงตามพิกเซลแรก) */
     private class CC(val labels: IntArray, val comps: List<Comp>)
 
-    private fun connectedComponents(mask: ByteArray, w: Int, h: Int, pol: String, labels: IntArray): CC {
-        if (Native.ok) {
-            val b = Native.buf(w, h)
+    private fun connectedComponents(mask: ByteArray, w: Int, h: Int, pol: String, labels: IntArray, buf: Native.Buf?): CC {
+        if (Native.ok && buf != null) {
+            val b = buf
             val cnt = Native.ccl(mask, w, h, labels, b.stats, b.parent, b.ids, Native.Buf.CAP)
             val comps = ArrayList<Comp>(cnt)
             for (k in 0 until cnt) {
@@ -343,18 +374,89 @@ object Scan {
         return CC(labels, comps)
     }
 
-    private fun classify(comps: List<Comp>, minH: Int, maxH: Int): GlyphSet {
+    private fun classify(comps: List<Comp>, minH: Int, maxH: Int, w: Int): GlyphSet {
         val glyphs = ArrayList<Comp>()
         val marks = ArrayList<Comp>()
+        val big = ArrayList<Comp>()
+        val bigMax = max(maxH, max(w * 30 / 100, minH * 6))
         for (c in comps) {
-            if (c.area < 4 || c.h > maxH || c.w > maxH * 6) continue
+            if (c.area < 4) continue
+            if (c.h > maxH) {
+                // ชั้นจอแสดง: ตัวใหญ่ (พาดหัว/SFX) เก็บแยกถ้าไม่ใหญ่เกินจริงและไม่แบน
+                if (c.h <= bigMax && c.w <= bigMax * 3 && c.area >= 80) {
+                    val fill = c.area.toDouble() / max(1, c.w * c.h)
+                    if (fill in 0.18..0.95 && c.w.toDouble() / c.h <= 12) {
+                        c.big = true
+                        big.add(c)
+                    }
+                }
+                continue
+            }
+            if (c.w > maxH * 6) continue
             if (c.h >= minH) {
                 val fill = c.area.toDouble() / (c.w * c.h)
                 if (c.w.toDouble() / c.h > 12 || (fill < 0.08 && c.h > 20)) continue
                 glyphs.add(c)
             } else if (c.w <= maxH) marks.add(c)
         }
-        return GlyphSet(glyphs, marks)
+        return GlyphSet(glyphs, marks, big)
+    }
+
+    /** หน้ากากรวมระยะสีเฉพาะที่ (ค่าเริ่มต้นเดียวกับ ztest2: minDist 48, minLuma 14) */
+    private fun colorAdaptiveMasks(px: IntArray, w: Int, h: Int, win: Int, buf: Native.Buf?): ByteArray {
+        if (Native.ok && buf != null) {
+            Native.colorAdaptive(px, w, h, win, 48, 14, null, null, buf.colC, buf.maskC)
+            return buf.maskC
+        }
+        val n = w * h
+        val dark = ByteArray(n)
+        val light = ByteArray(n)
+        val r = win shr 1
+        val colR = DoubleArray(w); val colG = DoubleArray(w); val colB = DoubleArray(w)
+        fun addRowC(y: Int, sign: Int) {
+            var i = y * w
+            for (x in 0 until w) {
+                val c = px[i]
+                colR[x] += sign * ((c shr 16) and 255)
+                colG[x] += sign * ((c shr 8) and 255)
+                colB[x] += sign * (c and 255)
+                i++
+            }
+        }
+        val d2min = 48*48; val d2strong = 4*d2min
+        for (y in 0..min(r, h - 1)) addRowC(y, 1)
+        for (y in 0 until h) {
+            if (y > 0) {
+                if (y + r < h) addRowC(y + r, 1)
+                if (y - r - 1 >= 0) addRowC(y - r - 1, -1)
+            }
+            val rows = min(h - 1, y + r) - max(0, y - r) + 1
+            var sR = 0.0; var sG = 0.0; var sB = 0.0
+            for (x in 0..min(r, w - 1)) { sR += colR[x]; sG += colG[x]; sB += colB[x] }
+            var i = y * w
+            for (x in 0 until w) {
+                if (x > 0) {
+                    if (x + r < w) { sR += colR[x + r]; sG += colG[x + r]; sB += colB[x + r] }
+                    if (x - r - 1 >= 0) { sR -= colR[x - r - 1]; sG -= colG[x - r - 1]; sB -= colB[x - r - 1] }
+                }
+                val nn = rows * (min(w - 1, x + r) - max(0, x - r) + 1)
+                val mr = sR / nn; val mg = sG / nn; val mb = sB / nn
+                val c = px[i]
+                val pr = ((c shr 16) and 255).toDouble(); val pg = ((c shr 8) and 255).toDouble(); val pb = (c and 255).toDouble()
+                val dr = pr - mr; val dg2 = pg - mg; val db = pb - mb
+                val dist2 = dr*dr + dg2*dg2 + db*db
+                if (dist2 > d2min) {
+                    val lm = (mr*299 + mg*587 + mb*114) / 1000.0
+                    val lp = (pr*299 + pg*587 + pb*114) / 1000.0
+                    if (abs(lp - lm) > 14 || dist2 > d2strong) {
+                        if (lp < lm) dark[i] = 1 else light[i] = 1
+                    }
+                }
+                i++
+            }
+        }
+        for (i in 0 until n) if (dark[i].toInt() != 0 || light[i].toInt() != 0) dark[i] = 1
+        return dark
     }
 
     /** ตัดรูในตัวอักษร (O, D, A) ที่โผล่ในอีกขั้วสี */
@@ -371,11 +473,11 @@ object Scan {
             val inner = sets[pair.first]
             val outer = sets[pair.second]
             val grid = HashMap<Long, MutableList<Comp>>()
-            for (c in inner.glyphs + inner.marks) {
+            for (c in inner.glyphs + inner.marks + inner.big) {
                 grid.getOrPut(key(c.x0 / 64, c.y0 / 64)) { ArrayList() }.add(c)
             }
             val children = HashMap<Comp, MutableList<Comp>>()
-            for (b in outer.glyphs) {
+            for (b in outer.glyphs + outer.big) {
                 val found = ArrayList<Comp>()
                 for (gy in (b.y0 / 64)..(b.y1 / 64)) {
                     for (gx in (b.x0 / 64)..(b.x1 / 64)) {
@@ -391,6 +493,7 @@ object Scan {
         for (s in sets) {
             s.glyphs.removeAll(dead)
             s.marks.removeAll(dead)
+            s.big.removeAll(dead)
         }
     }
 
@@ -424,52 +527,153 @@ object Scan {
         return Line(pol, glyphs, ArrayList(), b[0], b[1], b[2], b[3], quantile(glyphs.map { it.h }, 0.7), layer)
     }
 
-    private fun buildLines(set: GlyphSet, pol: String, maxH: Int, lineGap: Double, layer: Layer): List<Line> {
-        val g = set.glyphs.sortedBy { it.x0 }
+    /** รวมกลุ่มใกล้เคียงกัน (ขยายกรอบ bbox อีก maxH ทั้งสองแกนแล้วทับกัน) เพื่อประมาณมุมรายกลุ่ม */
+    private fun clusterGlyphs(glyphs: List<Comp>, maxH: Int): List<List<Comp>> {
+        val g = glyphs.sortedBy { it.x0 }
         val uf = IntArray(g.size) { it }
-
         fun find(a0: Int): Int {
             var a = a0
             while (uf[a] != a) { uf[a] = uf[uf[a]]; a = uf[a] }
             return a
         }
-
         fun join(a: Int, b: Int) {
-            val ra = find(a)
-            val rb = find(b)
+            val ra = find(a); val rb = find(b)
             if (ra != rb) uf[ra] = rb
         }
-
         for (i in g.indices) {
             var j = i + 1
-            while (j < g.size && g[j].x0 - g[i].x1 <= lineGap * maxH) {
-                val a = g[i]
-                val b = g[j]
-                val small = min(a.h, b.h)
-                val big = max(a.h, b.h)
-                if (big <= small * 2.5 && overlapYComp(a, b) >= small * 0.5 && b.x0 - a.x1 <= lineGap * big) join(i, j)
+            while (j < g.size && g[j].x0 - g[i].x1 <= maxH) {
+                val a = g[i]; val b = g[j]
+                val gapY = max(a.y0, b.y0) - min(a.y1, b.y1)
+                if (gapY <= maxH) join(i, j)
                 j++
             }
         }
         val groups = HashMap<Int, MutableList<Comp>>()
         for (i in g.indices) groups.getOrPut(find(i)) { ArrayList() }.add(g[i])
-        val lines = groups.values.map { makeLine(it, pol, layer) }.toMutableList()
+        return groups.values.toList()
+    }
 
-        // รวมแถวสระ/วรรณยุกต์ที่ตกเป็นบรรทัดแยก เข้ากับบรรทัดหลัก
+    /**
+     * ประมาณมุมเอียงของกลุ่มจากความชันเพื่อนบ้านขวาที่ใกล้ที่สุด (ระยะยุคลิด) ของแต่ละตัว
+     * prototype ใน tools/angle_proto.py: แนวนอนถูกปฏิเสธ, เอียง ±25° กู้ได้, ปนกันถูกปฏิเสธด้วย MAD
+     */
+    private fun estimateAngleDeg(glyphs: List<Comp>, maxH: Int): Float {
+        if (glyphs.size < 8) return 0f
+        val gs = glyphs.sortedBy { (it.x0 + it.x1) / 2.0 }
+        val slopes = ArrayList<Double>()
+        for (i in gs.indices) {
+            val a = gs[i]
+            val ax = (a.x0 + a.x1) / 2.0; val ay = (a.y0 + a.y1) / 2.0
+            var bestD = Double.MAX_VALUE; var bdx = 0.0; var bdy = 0.0; var found = false
+            var j = i + 1
+            while (j < gs.size) {
+                val b = gs[j]
+                val dx = (b.x0 + b.x1) / 2.0 - ax
+                if (dx > 3.0 * maxH) break
+                if (dx > 0.25 * maxH && max(a.h, b.h) <= min(a.h, b.h) * 2.5) {
+                    val dy = (b.y0 + b.y1) / 2.0 - ay
+                    val d2 = dx * dx + dy * dy
+                    if (d2 < bestD) { bestD = d2; bdx = dx; bdy = dy; found = true }
+                }
+                j++
+            }
+            if (found && abs(bdy) <= 1.1 * maxH && bdx > 0) slopes.add(bdy / bdx)
+        }
+        if (slopes.size < 8) return 0f
+        val med = slopes.sorted()[slopes.size / 2]
+        val mad = slopes.map { abs(it - med) }.sorted()[slopes.size / 2]
+        val ang = Math.toDegrees(kotlin.math.atan(med))
+        val madDeg = abs(Math.toDegrees(kotlin.math.atan(med + mad) - kotlin.math.atan(med)))
+        return if (abs(ang) >= 4.0 && madDeg <= 3.5) ang.toFloat() else 0f
+    }
+
+    /** คำนวณกรอบหมุน (u,v) ของตัวอักษรตามมุมองศา; มุม 0 = กรอบแกนปกติ */
+    private fun rotFrame(c: Comp, angDeg: Float) {
+        if (angDeg == 0f) {
+            c.ru0 = c.x0; c.rv0 = c.y0; c.ru1 = c.x1; c.rv1 = c.y1
+            return
+        }
+        val th = Math.toRadians(angDeg.toDouble())
+        val cos = kotlin.math.cos(th); val sin = kotlin.math.sin(th)
+        val cx = (c.x0 + c.x1) / 2.0; val cy = (c.y0 + c.y1) / 2.0
+        val u = cx * cos + cy * sin
+        val v = -cx * sin + cy * cos
+        val wr = c.w * abs(cos) + c.h * abs(sin)
+        val hr = c.w * abs(sin) + c.h * abs(cos)
+        c.ru0 = (u - wr / 2).roundToInt(); c.ru1 = (u + wr / 2).roundToInt()
+        c.rv0 = (v - hr / 2).roundToInt(); c.rv1 = (v + hr / 2).roundToInt()
+    }
+
+    private fun buildLines(set: GlyphSet, pol: String, maxH: Int, lineGap: Double, layer: Layer, deskew: Boolean): List<Line> {
+        val allGlyphs = ArrayList<Comp>(set.glyphs.size + set.big.size)
+        allGlyphs.addAll(set.glyphs); allGlyphs.addAll(set.big)
+        val lines = ArrayList<Line>()
+        if (allGlyphs.isNotEmpty()) {
+            for (cluster in clusterGlyphs(allGlyphs, maxH)) {
+                val ang = if (deskew) estimateAngleDeg(cluster, maxH) else 0f
+                for (c in cluster) rotFrame(c, ang)
+                val g = cluster.sortedBy { it.ru0 }
+                val uf = IntArray(g.size) { it }
+                fun find(a0: Int): Int {
+                    var a = a0
+                    while (uf[a] != a) { uf[a] = uf[uf[a]]; a = uf[a] }
+                    return a
+                }
+                fun join(a: Int, b: Int) {
+                    val ra = find(a); val rb = find(b)
+                    if (ra != rb) uf[ra] = rb
+                }
+                for (i in g.indices) {
+                    var j = i + 1
+                    while (j < g.size && g[j].ru0 - g[i].ru1 <= lineGap * maxH) {
+                        val a = g[i]; val b = g[j]
+                        val ha = a.rv1 - a.rv0; val hb = b.rv1 - b.rv0
+                        val small = min(ha, hb); val big = max(ha, hb)
+                        val ovV = min(a.rv1, b.rv1) - max(a.rv0, b.rv0)
+                        if (big <= small * 2.5 && ovV >= small * 0.5 && b.ru0 - a.ru1 <= lineGap * big) join(i, j)
+                        j++
+                    }
+                }
+                val groups = HashMap<Int, MutableList<Comp>>()
+                for (i in g.indices) groups.getOrPut(find(i)) { ArrayList() }.add(g[i])
+                for (grp in groups.values) {
+                    val L = makeLine(grp, pol, layer)
+                    L.angleDeg = ang
+                    var u0 = Int.MAX_VALUE; var v0 = Int.MAX_VALUE; var u1 = 0; var v1 = 0
+                    for (c in grp) {
+                        if (c.ru0 < u0) u0 = c.ru0
+                        if (c.rv0 < v0) v0 = c.rv0
+                        if (c.ru1 > u1) u1 = c.ru1
+                        if (c.rv1 > v1) v1 = c.rv1
+                    }
+                    L.u0 = u0; L.v0 = v0; L.u1 = u1; L.v1 = v1
+                    lines.add(L)
+                }
+            }
+        }
+
+        // รวมแถวสระ/วรรณยุกต์ที่ตกเป็นบรรทัดแยก เข้ากับบรรทัดหลัก (เทียบในเฟรมเดียวกัน)
+        fun loF(L: Line) = if (L.angleDeg != 0f) L.u0 else L.x0
+        fun hiF(L: Line) = if (L.angleDeg != 0f) L.u1 else L.x1
+        fun loV(L: Line) = if (L.angleDeg != 0f) L.v0 else L.y0
+        fun hiV(L: Line) = if (L.angleDeg != 0f) L.v1 else L.y1
+        fun sameFrame(a: Line, b: Line) = abs(a.angleDeg - b.angleDeg) < 1f
         lines.sortByDescending { it.h }
         val dead = HashSet<Line>()
         for (i in lines.size - 1 downTo 1) {
             val s = lines[i]
-            val covered = s.glyphs.sumOf { it.w.toLong() }.toDouble() / max(1, s.x1 - s.x0)
+            val covered = s.glyphs.sumOf { it.w.toLong() }.toDouble() / max(1, hiF(s) - loF(s))
             val tiny = s.glyphs.size <= 2
             if (!tiny && covered >= 0.55) continue
             var best: Line? = null
             var bestGap = Double.MAX_VALUE
             for (j in 0 until i) {
                 val L = lines[j]
-                val gap = -overlapY(s, L).toDouble()
+                if (!sameFrame(s, L)) continue
+                val gap = -(min(hiV(s), hiV(L)) - max(loV(s), loV(L))).toDouble()
                 if (s.h < L.h * (if (tiny) 0.85 else 0.6) &&
-                    s.x0 >= L.x0 - 0.8 * L.h && s.x1 <= L.x1 + 0.8 * L.h &&
+                    loF(s) >= loF(L) - 0.8 * L.h && hiF(s) <= hiF(L) + 0.8 * L.h &&
                     gap <= 0.3 * L.h && gap < bestGap
                 ) { best = L; bestGap = gap }
             }
@@ -486,8 +690,18 @@ object Scan {
             var best: Line? = null
             var bestD = Double.MAX_VALUE
             for (L in lines) {
-                if (cx < L.x0 - 0.8 * L.h || cx > L.x1 + 0.8 * L.h || cy < L.y0 - 0.6 * L.h || cy > L.y1 + 0.5 * L.h) continue
-                val d = abs(cy - (L.y0 + L.y1) / 2.0)
+                val d: Double
+                if (L.angleDeg != 0f) {
+                    val th = Math.toRadians(L.angleDeg.toDouble())
+                    val cos = kotlin.math.cos(th); val sin = kotlin.math.sin(th)
+                    val eu = cx * cos + cy * sin
+                    val ev = -cx * sin + cy * cos
+                    if (eu < L.u0 - 0.8 * L.h || eu > L.u1 + 0.8 * L.h || ev < L.v0 - 0.6 * L.h || ev > L.v1 + 0.5 * L.h) continue
+                    d = abs(ev - (L.v0 + L.v1) / 2.0)
+                } else {
+                    if (cx < L.x0 - 0.8 * L.h || cx > L.x1 + 0.8 * L.h || cy < L.y0 - 0.6 * L.h || cy > L.y1 + 0.5 * L.h) continue
+                    d = abs(cy - (L.y0 + L.y1) / 2.0)
+                }
                 if (d < bestD) { best = L; bestD = d }
             }
             best?.marks?.add(m)
@@ -498,6 +712,21 @@ object Scan {
             all.addAll(L.marks)
             val b = bbox(all)
             L.x0 = b[0]; L.y0 = b[1]; L.x1 = b[2]; L.y1 = b[3]
+            // กรอบเฟรมหมุนรวมวรรณยุกต์ด้วย (คำนวณตรงจากศูนย์กลาง ไม่พึ่งช่องชั่วคราวของ Comp)
+            if (L.angleDeg != 0f) {
+                val th = Math.toRadians(L.angleDeg.toDouble())
+                val cos = kotlin.math.cos(th); val sin = kotlin.math.sin(th)
+                var u0 = Int.MAX_VALUE; var v0 = Int.MAX_VALUE; var u1 = Int.MIN_VALUE; var v1 = Int.MIN_VALUE
+                for (c in all) {
+                    val ccx = (c.x0 + c.x1) / 2.0; val ccy = (c.y0 + c.y1) / 2.0
+                    val u = ccx * cos + ccy * sin; val v = -ccx * sin + ccy * cos
+                    val wr = c.w * abs(cos) + c.h * abs(sin)
+                    val hr = c.w * abs(sin) + c.h * abs(cos)
+                    u0 = min(u0, (u - wr / 2).roundToInt()); u1 = max(u1, (u + wr / 2).roundToInt())
+                    v0 = min(v0, (v - hr / 2).roundToInt()); v1 = max(v1, (v + hr / 2).roundToInt())
+                }
+                if (u1 > u0) { L.u0 = u0; L.v0 = v0; L.u1 = u1; L.v1 = v1 }
+            }
         }
         return lines
     }
@@ -558,7 +787,10 @@ object Scan {
             val sorted = items.sortedBy { it.y0 }.toMutableList()
             var x0 = Int.MAX_VALUE; var y0 = Int.MAX_VALUE; var x1 = 0; var y1 = 0
             for (l in sorted) { x0 = min(x0, l.x0); y0 = min(y0, l.y0); x1 = max(x1, l.x1); y1 = max(y1, l.y1) }
-            Block(sorted[0].pol, sorted, x0, y0, x1, y1, sorted[0].layer)
+            Block(sorted[0].pol, sorted, x0, y0, x1, y1, sorted[0].layer).also { b ->
+                // มุมหลักของบล็อก: มุมของบรรทัดแรกที่ไม่ใช่ศูนย์ ถ้ามี
+                b.angleDeg = sorted.firstOrNull { it.angleDeg != 0f }?.angleDeg ?: 0f
+            }
         }
     }
 
@@ -674,20 +906,36 @@ object Scan {
             if (L.marks.size > 1.5 * gl.size) why.add("marks")
             val fill = medD(gl.map { it.area.toDouble() / max(1, it.w * it.h) })
             if (fill < 0.15 || fill > 0.92) why.add("shape")
-            val mt = medD(gl.map { it.y0.toDouble() })
-            val mb = medD(gl.map { it.y1.toDouble() })
-            val aligned = gl.count { abs(it.y0 - mt) <= 0.2 * L.h || abs(it.y1 - mb) <= 0.2 * L.h }
+            val aligned: Int
+            if (L.angleDeg != 0f) {
+                // เทียบการเรียงเส้นในเฟรมหมุน: พิกัด v ของศูนย์กลางตัวอักษรต้องเกาะเส้นเดียวกัน
+                val th = Math.toRadians(L.angleDeg.toDouble())
+                val sin = kotlin.math.sin(th); val cos = kotlin.math.cos(th)
+                val vs = gl.map { c -> -((c.x0 + c.x1) / 2.0) * sin + ((c.y0 + c.y1) / 2.0) * cos }
+                val mv = medD(vs)
+                aligned = vs.count { abs(it - mv) <= 0.4 * L.h }
+            } else {
+                val mt = medD(gl.map { it.y0.toDouble() })
+                val mb = medD(gl.map { it.y1.toDouble() })
+                aligned = gl.count { abs(it.y0 - mt) <= 0.2 * L.h || abs(it.y1 - mb) <= 0.2 * L.h }
+            }
             if (aligned < 0.5 * gl.size) why.add("align")
 
-            val cons = ArrayList<Double>()
-            val step = max(1, gl.size / 12)
-            var k = 0
-            while (k < gl.size) {
-                val c = ringContrast(gray, w, h, L.layer, gl[k])
-                if (c.isFinite()) cons.add(c)
-                k += step
+            // ชั้นระยะสีวัดคอนทราสต์มาด้วยระยะสีแล้ว ไม่ต้องวัดซ้ำด้วย luma รอบตัว
+            val contrast: Double
+            if (L.pol == "colorA") {
+                contrast = Double.POSITIVE_INFINITY
+            } else {
+                val cons = ArrayList<Double>()
+                val step = max(1, gl.size / 12)
+                var k = 0
+                while (k < gl.size) {
+                    val c = ringContrast(gray, w, h, L.layer, gl[k])
+                    if (c.isFinite()) cons.add(c)
+                    k += step
+                }
+                contrast = if (cons.isEmpty()) Double.POSITIVE_INFINITY else medD(cons)
             }
-            val contrast = if (cons.isEmpty()) Double.POSITIVE_INFINITY else medD(cons)
             if (contrast < minInk) why.add("contrast")
             if (why.size >= 2 || contrast < 12) continue
             kept.add(L)
@@ -710,10 +958,10 @@ object Scan {
     }
 
     // ---------------------------------------------------------------- repair / threshold
-    private fun autoDarkThreshold(px: IntArray, gray: ByteArray, w: Int, h: Int, color: Int, tol: Int, minH: Int, maxH: Int): Int? {
+    private fun autoDarkThreshold(px: IntArray, gray: ByteArray, w: Int, h: Int, color: Int, tol: Int, minH: Int, maxH: Int, buf: Native.Buf?): Int? {
         val mask = colorMask(px, w * h, color, tol)
-        val cc = connectedComponents(mask, w, h, "color", IntArray(w * h))
-        val cls = classify(cc.comps, minH, maxH)
+        val cc = connectedComponents(mask, w, h, "color", buf?.labelsA ?: IntArray(w * h), buf)
+        val cls = classify(cc.comps, minH, maxH, w)
         val near = dilate(mask, w, h, 2)
         val hist = DoubleArray(256)
         var total = 0.0
@@ -842,6 +1090,93 @@ object Scan {
         return o
     }
 
+    /** การกัดกร่อนแบบแยกแนวนอน/แนวตั้ง (คู่ของ dilate) — ใช้คู่กับ dilate เป็น closing */
+    fun erode(m: ByteArray, w: Int, h: Int, r: Int): ByteArray {
+        if (r <= 0) return m.copyOf()
+        if (Native.ok) {
+            val out = ByteArray(w * h)
+            Native.erode(m, w, h, r, out, IntArray(w))
+            return out
+        }
+        // สำรอง Kotlin: นับหน้าต่างแนวนอนด้วยผลรวมเลื่อน แล้วแนวตั้งแบบเดียวกัน (ขอบนอกระยะ r = 0)
+        val t = ByteArray(w * h)
+        val o = ByteArray(w * h)
+        for (y in 0 until h) {
+            val row = y * w
+            var sum = 0
+            for (x in 0..min(w - 1, r)) sum += m[row + x].toInt()
+            for (x in 0 until w) {
+                val lo = max(0, x - r); val hi = min(w - 1, x + r)
+                if (hi - lo == 2 * r && sum == hi - lo + 1) t[row + x] = 1
+                val rem = x - r
+                if (rem >= 0) sum -= m[row + rem].toInt()
+                val add = x + r + 1
+                if (add < w) sum += m[row + add].toInt()
+            }
+        }
+        val colSum = IntArray(w)
+        for (x in 0 until w) {
+            var sum = 0
+            for (y in 0..min(h - 1, r)) sum += t[y * w + x].toInt()
+            for (y in 0 until h) {
+                val lo = max(0, y - r); val hi = min(h - 1, y + r)
+                if (hi - lo == 2 * r && sum == hi - lo + 1) o[y * w + x] = 1
+                val rem = y - r
+                if (rem >= 0) sum -= t[rem * w + x].toInt()
+                val add2 = y + r + 1
+                if (add2 < h) sum += t[add2 * w + x].toInt()
+                colSum[x] = sum
+            }
+        }
+        return o
+    }
+
+    // บัฟเฟอร์ชั่วคราวของการเติมไร้รอยต่อ ใช้ซ้ำข้ามบล็อก (โตขึ้นตามขนาดใหญ่สุดที่เจอ)
+    private var fsAcc: FloatArray? = null
+    private var fsAcc2: FloatArray? = null
+    private var fsDil: ByteArray? = null
+    private var fsRun: IntArray? = null
+    private val fsLock = Any()
+
+    /** เติมลบแบบฮาร์มอนิก (ไร้รอยต่อบนไล่เฉด/แผงโปร่งแสง): native เป็นหลัก, Kotlin ทำ GS ซ้ำหลัง fillMasked */
+    fun fillSeamless(px: IntArray, w: Int, h: Int, m: ByteArray) {
+        if (Native.ok) {
+            val n = w * h
+            synchronized(fsLock) {
+                if (fsAcc == null || fsAcc!!.size < n * 3) fsAcc = FloatArray(n * 3)
+                if (fsAcc2 == null || fsAcc2!!.size < n * 3) fsAcc2 = FloatArray(n * 3)
+                if (fsDil == null || fsDil!!.size < n) fsDil = ByteArray(n)
+                if (fsRun == null || fsRun!!.size < w) fsRun = IntArray(w)
+                Native.fillHarmonic(px, w, h, m, fsAcc!!, fsAcc2!!, 24, fsDil!!, fsRun!!)
+            }
+            return
+        }
+        fillMasked(px, w, h, m)
+        // สำรอง: เกลี่ย Gauss-Seidel 12 รอบสลับทิศเฉพาะในมาสก์
+        for (iter in 0 until 12) {
+            val fwd = iter % 2 == 0
+            for (yy in 0 until h) {
+                val y = if (fwd) yy else h - 1 - yy
+                for (xx in 0 until w) {
+                    val x = if (fwd) xx else w - 1 - xx
+                    val i = y * w + x
+                    if (m[i] == 0.toByte()) continue
+                    var sr = 0; var sg = 0; var sb = 0; var cnt = 0
+                    if (x > 0) { val c = px[i - 1]; sr += (c shr 16) and 255; sg += (c shr 8) and 255; sb += c and 255; cnt++ }
+                    if (x + 1 < w) { val c = px[i + 1]; sr += (c shr 16) and 255; sg += (c shr 8) and 255; sb += c and 255; cnt++ }
+                    if (y > 0) { val c = px[i - w]; sr += (c shr 16) and 255; sg += (c shr 8) and 255; sb += c and 255; cnt++ }
+                    if (y + 1 < h) { val c = px[i + w]; sr += (c shr 16) and 255; sg += (c shr 8) and 255; sb += c and 255; cnt++ }
+                    if (cnt == 0) continue
+                    val old = px[i]
+                    val nr = (((old shr 16) and 255) + (sr / cnt - ((old shr 16) and 255)) * 1.6).roundToInt().coerceIn(0, 255)
+                    val ng = (((old shr 8) and 255) + (sg / cnt - ((old shr 8) and 255)) * 1.6).roundToInt().coerceIn(0, 255)
+                    val nb = ((old and 255) + (sb / cnt - (old and 255)) * 1.6).roundToInt().coerceIn(0, 255)
+                    px[i] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                }
+            }
+        }
+    }
+
     /** เติมพิกเซลที่ถูกลบจากสองข้างของแถว (แนวนอน + แนวตั้ง) — เกลี่ยไล่เฉดพื้นได้ */
     fun fillMasked(px: IntArray, w: Int, h: Int, m: ByteArray) {
         if (Native.ok) {
@@ -905,29 +1240,156 @@ object Scan {
         }
     }
 
+    // ---------------------------------------------------------------- 3D quad + homography
+
+    /** แท็กสามมิติของบล็อก: มุมสี่เหลี่ยมของระนาบข้อความจากจุดสุดโต่งของมุมตัวอักษร + คะแนนเปอร์สเปกทีฟ */
+    private fun tagQuad(b: Block) {
+        var tlx = 0f; var tly = 0f; var sMin = Float.MAX_VALUE
+        var brx = 0f; var bry = 0f; var sMax = -Float.MAX_VALUE
+        var trx = 0f; var tryy = 0f; var dMax = -Float.MAX_VALUE
+        var blx = 0f; var bly = 0f; var dMin = Float.MAX_VALUE
+        var n = 0
+        fun seen(x: Int, y: Int) {
+            n++
+            val sm = x + y; val df = x - y
+            if (sm < sMin) { sMin = sm.toFloat(); tlx = x.toFloat(); tly = y.toFloat() }
+            if (sm > sMax) { sMax = sm.toFloat(); brx = x.toFloat(); bry = y.toFloat() }
+            if (df > dMax) { dMax = df.toFloat(); trx = x.toFloat(); tryy = y.toFloat() }
+            if (df < dMin) { dMin = df.toFloat(); blx = x.toFloat(); bly = y.toFloat() }
+        }
+        for (l in b.lines) {
+            for (c in l.glyphs) { seen(c.x0, c.y0); seen(c.x1, c.y0); seen(c.x0, c.y1); seen(c.x1, c.y1) }
+            for (c in l.marks) { seen(c.x0, c.y0); seen(c.x1, c.y0); seen(c.x0, c.y1); seen(c.x1, c.y1) }
+        }
+        if (n < 4) return
+        val q = floatArrayOf(tlx, tly, trx, tryy, brx, bry, blx, bly)
+        // กันมุมซ้ำกัน (บล็อกเส้นเดียวสูง/แคบมาก)
+        if (q.distinct().size < 8) return
+        fun edge(ax: Float, ay: Float, bx: Float, by: Float): Float {
+            val dx = bx - ax; val dy = by - ay
+            return sqrt(dx * dx + dy * dy)
+        }
+        val top = edge(q[0], q[1], q[2], q[3]); val bot = edge(q[6], q[7], q[4], q[5])
+        val left = edge(q[0], q[1], q[6], q[7]); val right = edge(q[2], q[3], q[4], q[5])
+        val e1 = abs(top - bot) / max(1f, max(top, bot))
+        val e2 = abs(left - right) / max(1f, max(left, right))
+        b.quad = q
+        b.persp = max(e1, e2)
+    }
+
+    /** ขยาย quad ออกจากจุดศูนย์กลางบล็อกทีละ pad พิกเซล (สำหรับขอบภาพ OCR) */
+    private fun expandQuad(q: FloatArray, pad: Float): FloatArray {
+        var cx = 0f; var cy = 0f
+        for (i in 0 until 4) { cx += q[i * 2]; cy += q[i * 2 + 1] }
+        cx /= 4; cy /= 4
+        val out = FloatArray(8)
+        for (i in 0 until 4) {
+            val x = q[i * 2]; val y = q[i * 2 + 1]
+            val dx = x - cx; val dy = y - cy
+            val len = sqrt(dx * dx + dy * dy)
+            if (len > 0.001f) {
+                out[i * 2] = x + dx / len * pad * 1.4f
+                out[i * 2 + 1] = y + dy / len * pad * 1.4f
+            } else { out[i * 2] = x; out[i * 2 + 1] = y }
+        }
+        return out
+    }
+
+    /** แก้ homography (src 4 จุด -> dst 4 จุด) ด้วย Gaussian elimination 8x8 คืน h[9] แถวละ 3 ค่า h8=1 */
+    fun solveHomography(src: FloatArray, dst: FloatArray): DoubleArray {
+        val n = 8
+        val m = Array(n) { DoubleArray(n + 1) }
+        for (k in 0 until 4) {
+            val x = src[k * 2].toDouble(); val y = src[k * 2 + 1].toDouble()
+            val X = dst[k * 2].toDouble(); val Y = dst[k * 2 + 1].toDouble()
+            val r0 = m[k * 2]; val r1 = m[k * 2 + 1]
+            r0[0] = x; r0[1] = y; r0[2] = 1.0; r0[6] = -X * x; r0[7] = -X * y; r0[8] = X
+            r1[3] = x; r1[4] = y; r1[5] = 1.0; r1[6] = -Y * x; r1[7] = -Y * y; r1[8] = Y
+        }
+        for (col in 0 until n) {
+            var piv = col; var best = abs(m[col][col])
+            for (r in col + 1 until n) { val v = abs(m[r][col]); if (v > best) { best = v; piv = r } }
+            if (best < 1e-12) continue
+            if (piv != col) { val t = m[col]; m[col] = m[piv]; m[piv] = t }
+            val d = m[col][col]
+            for (j in col..n) m[col][j] /= d
+            for (r in 0 until n) {
+                if (r != col && m[r][col] != 0.0) {
+                    val f = m[r][col]
+                    for (j in col..n) m[r][j] -= f * m[col][j]
+                }
+            }
+        }
+        val h = DoubleArray(9)
+        for (i in 0 until n) h[i] = m[i][n]
+        h[8] = 1.0
+        return h
+    }
+
+    fun applyHomography(h: DoubleArray, x: Double, y: Double): Pair<Double, Double> {
+        val d = h[6] * x + h[7] * y + h[8]
+        return Pair((h[0] * x + h[1] * y + h[2]) / d, (h[3] * x + h[4] * y + h[5]) / d)
+    }
+
     // ---------------------------------------------------------------- OCR input
-    /** ภาพขาวดำรายกล่อง (พื้นขาว ตัวดำ ไม่มีกรอบบอลลูน/เส้นที่ลบ) ให้ OCR อ่านง่าย */
+    /** ภาพขาวดำรายกล่อง (พื้นขาว ตัวดำ ไม่มีกรอบบอลลูน/เส้นที่ลบ) ให้ OCR อ่านง่าย
+     *  บล็อกเอียง/เปอร์สเปกทีฟ: warp ผ่าน homography ของ quad สามมิติให้ข้อความตรงก่อนอ่าน
+     *  แล้วปิดช่องว่างจากเส้น/เงาทับตัวอักษรด้วย closing r=2 */
     fun renderBlock(res: ScanResult, block: Block): Bitmap? {
         val w = res.w
         val h = res.h
         val layer = block.layer
         val lineH = quantile(block.lines.map { it.h }, 0.5).coerceAtLeast(1)
         val pad = 3
-        val x0 = max(0, block.x0 - pad)
-        val y0 = max(0, block.y0 - pad)
-        val bw = min(w, block.x1 + pad) - x0
-        val bh = min(h, block.y1 + pad) - y0
-        if (bw < 4 || bh < 4) return null
+        val useWarp = block.quad != null && (block.angleDeg != 0f || block.persp > 0.10f)
+        val bw: Int
+        val bh: Int
+        val srcIdx: IntArray
+        if (!useWarp) {
+            val x0 = max(0, block.x0 - pad)
+            val y0 = max(0, block.y0 - pad)
+            bw = min(w, block.x1 + pad) - x0
+            bh = min(h, block.y1 + pad) - y0
+            if (bw < 4 || bh < 4) return null
+            srcIdx = IntArray(bw * bh)
+            for (y in 0 until bh) {
+                var idx = y * bw
+                val gy = y0 + y
+                for (x in 0 until bw) { srcIdx[idx] = gy * w + x0 + x; idx++ }
+            }
+        } else {
+            val q = expandQuad(block.quad!!, pad.toFloat())
+            fun elen(a: Int, b: Int): Float {
+                val dx = q[b * 2] - q[a * 2]; val dy = q[b * 2 + 1] - q[a * 2 + 1]
+                return sqrt(dx * dx + dy * dy)
+            }
+            bw = (((elen(0, 1) + elen(3, 2)) / 2f).roundToInt()).coerceAtLeast(4)
+            bh = (((elen(0, 3) + elen(1, 2)) / 2f).roundToInt()).coerceAtLeast(4)
+            if (bw < 4 || bh < 4) return null
+            val unit = floatArrayOf(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f)
+            val hm = solveHomography(unit, q)
+            srcIdx = IntArray(bw * bh)
+            for (oy in 0 until bh) {
+                val v = (oy + 0.5) / bh
+                for (ox in 0 until bw) {
+                    val u = (ox + 0.5) / bw
+                    val (sx, sy) = applyHomography(hm, u, v)
+                    val xi = sx.roundToInt(); val yi = sy.roundToInt()
+                    srcIdx[oy * bw + ox] = if (xi in 0 until w && yi in 0 until h) yi * w + xi else -1
+                }
+            }
+        }
 
         val ids = ByteArray(layer.count + 1)
         for (l in block.lines) {
             for (c in l.glyphs) ids[c.id] = 1
             for (c in l.marks) ids[c.id] = 1
         }
-        val keep = ByteArray(bw * bh)
+        var keep = ByteArray(bw * bh)
         for (y in 0 until bh) {
             for (x in 0 until bw) {
-                if (ids[layer.labels[(y + y0) * w + x + x0]] == 0.toByte()) continue
+                val si = srcIdx[y * bw + x]
+                if (si < 0 || ids[layer.labels[si]] == 0.toByte()) continue
                 for (dy in -1..1) for (dx in -1..1) {
                     val nx = x + dx
                     val ny = y + dy
@@ -935,38 +1397,40 @@ object Scan {
                 }
             }
         }
+        // ปิดช่องขาดจากเส้น/เงา/ตัวบังที่พาดตัวอักษร (closing)
+        keep = erode(dilate(keep, bw, bh, 2), bw, bh, 2)
         val invert = !block.pol.startsWith("dark")
-        fun valAt(x: Int, y: Int): Int {
-            val v = res.gray[(y + y0) * w + x + x0].toInt() and 255
+        fun valAt(si: Int): Int {
+            val v = res.gray[si].toInt() and 255
             return if (invert) 255 - v else v
         }
         var ink = 0.0
         var nInk = 0
         var bg = 0.0
         var nBg = 0
-        for (y in 0 until bh) {
-            for (x in 0 until bw) {
-                if (keep[y * bw + x] == 0.toByte()) { bg += valAt(x, y); nBg++ }
-                else if (layer.mask[(y + y0) * w + x + x0] != 0.toByte()) { ink += valAt(x, y); nInk++ }
-            }
+        for (i in 0 until bw * bh) {
+            val si = srcIdx[i]
+            if (si < 0) continue
+            if (keep[i] == 0.toByte()) { bg += valAt(si); nBg++ }
+            else if (layer.mask[si] != 0.toByte()) { ink += valAt(si); nInk++ }
         }
         val lo = if (nInk > 0) ink / nInk else 0.0
         val hi = max(lo + 30, if (nBg > 0) bg / nBg else 255.0)
         val out = IntArray(bw * bh) { 0xFFFFFFFF.toInt() }
-        for (y in 0 until bh) {
-            for (x in 0 until bw) {
-                val i = y * bw + x
-                val gi = (y + y0) * w + x + x0
-                if (block.pol == "color") {
-                    if (layer.mask[gi] != 0.toByte() && ids[layer.labels[gi]] != 0.toByte()) out[i] = 0xFF000000.toInt()
-                } else if (keep[i] != 0.toByte()) {
-                    val v = (((valAt(x, y) - lo) / (hi - lo)) * 255).roundToInt().coerceIn(0, 255)
-                    out[i] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
-                }
+        val isColor = block.pol.startsWith("color")
+        for (i in 0 until bw * bh) {
+            val si = srcIdx[i]
+            if (si < 0) continue
+            if (isColor) {
+                if (layer.mask[si] != 0.toByte() && ids[layer.labels[si]] != 0.toByte()) out[i] = 0xFF000000.toInt()
+                else if (keep[i] != 0.toByte() && layer.mask[si] != 0.toByte()) out[i] = 0xFF000000.toInt()
+            } else if (keep[i] != 0.toByte()) {
+                val v = (((valAt(si) - lo) / (hi - lo)) * 255).roundToInt().coerceIn(0, 255)
+                out[i] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
             }
         }
         val src = Bitmap.createBitmap(out, bw, bh, Bitmap.Config.ARGB_8888)
-        var scale = (40.0 / lineH).coerceIn(0.5, 4.0)
+        var scale = (48.0 / lineH).coerceIn(0.5, 4.0)
         val cap = 2200.0
         if (bw * scale + 40 > cap) scale = (cap - 40) / bw
         if (bh * scale + 40 > cap) scale = min(scale, (cap - 40) / bh)
@@ -984,7 +1448,7 @@ object Scan {
     }
 
     /** สร้างภาพพื้นหลังของกล่องที่ลบตัวอักษรเดิมแล้ว (ใช้เป็นพื้นหลัง TextView) */
-    fun buildItem(px: IntArray, w: Int, h: Int, b: Block, text: String, eraseMode: String, eraseR: Int, boxPad: Int): Built? {
+    fun buildItem(px: IntArray, w: Int, h: Int, b: Block, text: String, eraseMode: String, eraseR: Int, boxPad: Int, seamless: Boolean = true): Built? {
         val bw = b.x1 - b.x0
         val bh = b.y1 - b.y0
         if (bw < 8 || bh < 8) return null
@@ -1007,6 +1471,11 @@ object Scan {
         val region = IntArray(cw * ch)
         for (y in 0 until ch) System.arraycopy(src, (ry0 + y) * w + rx0, region, y * cw, cw)
 
+        val ids = ByteArray(b.layer.count + 1)
+        for (l in b.lines) {
+            for (c in l.glyphs) ids[c.id] = 1
+            for (c in l.marks) ids[c.id] = 1
+        }
         val mask = ByteArray(cw * ch)
         if (eraseMode == "box") {
             val bx0 = max(0, tx0 - rx0)
@@ -1015,11 +1484,6 @@ object Scan {
             val by1 = min(ch, ty1 - ry0)
             for (y in by0 until by1) for (x in bx0 until bx1) mask[y * cw + x] = 1
         } else {
-            val ids = ByteArray(b.layer.count + 1)
-            for (l in b.lines) {
-                for (c in l.glyphs) ids[c.id] = 1
-                for (c in l.marks) ids[c.id] = 1
-            }
             for (y in 0 until ch) {
                 val gy = ry0 + y
                 for (x in 0 until cw) {
@@ -1029,23 +1493,24 @@ object Scan {
             }
         }
         val m2 = if (eraseR > 0) dilate(mask, cw, ch, eraseR) else mask
-        fillMasked(region, cw, ch, m2)
+        if (seamless) fillSeamless(region, cw, ch, m2) else fillMasked(region, cw, ch, m2)
 
         val patch = Bitmap.createBitmap(region, cw, ch, Bitmap.Config.ARGB_8888)
-        val ink = inkOf(src, w, b)
+        val ink = inkOf(src, w, b, ids)
         val bg = bgOf(src, w, h, b)
-        return Built(Rect(rx0, ry0, rx1, ry1), text, bg, ink, patch, pad)
+        val quadNorm = b.quad?.let { q ->
+            FloatArray(8) { i ->
+                val v = if (i % 2 == 0) (q[i] - rx0) / cw else (q[i] - ry0) / ch
+                v.coerceIn(0f, 1f)
+            }
+        }
+        return Built(Rect(rx0, ry0, rx1, ry1), text, bg, ink, patch, pad, quadNorm, b.persp)
     }
 
     /** สีตัวอักษรเดิม (มัธยฐาน) ใช้ตั้งสีคำแปลให้เหมือนต้นฉบับ */
-    private fun inkOf(px: IntArray, w: Int, b: Block): Int {
+    private fun inkOf(px: IntArray, w: Int, b: Block, ids: ByteArray): Int {
         val hr = IntArray(256); val hg = IntArray(256); val hb = IntArray(256)
         var n = 0
-        val ids = ByteArray(b.layer.count + 1)
-        for (l in b.lines) {
-            for (c in l.glyphs) ids[c.id] = 1
-            for (c in l.marks) ids[c.id] = 1
-        }
         for (y in b.y0 until b.y1) {
             for (x in b.x0 until b.x1) {
                 val i = y * w + x
