@@ -1423,7 +1423,6 @@ object Scan {
             if (si < 0) continue
             if (isColor) {
                 if (layer.mask[si] != 0.toByte() && ids[layer.labels[si]] != 0.toByte()) out[i] = 0xFF000000.toInt()
-                else if (keep[i] != 0.toByte() && layer.mask[si] != 0.toByte()) out[i] = 0xFF000000.toInt()
             } else if (keep[i] != 0.toByte()) {
                 val v = (((valAt(si) - lo) / (hi - lo)) * 255).roundToInt().coerceIn(0, 255)
                 out[i] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v

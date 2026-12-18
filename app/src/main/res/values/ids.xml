@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- ภาพพื้นหลังตั้งต้น (patch ที่ลบตัวอักษรแล้ว) เก็บไว้ที่ View เพื่อ warp 3D ซ้ำได้โดยไม่ซ้อนภาพเก่า -->
+    <item name="overlay_base" type="id" />
+</resources>

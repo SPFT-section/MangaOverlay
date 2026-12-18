@@ -736,17 +736,17 @@ class OverlayService : Service() {
             outBmp
         }
         if (tv.parent !== container) { warped.recycle(); return -1 }
-        // ทับลงบนภาพพื้นหลังเดิม (patch ที่ลบตัวอักษรแล้ว) แล้วตั้งเป็นพื้นหลังใหม่
-        val bgd = tv.background as? android.graphics.drawable.BitmapDrawable
-        val base = bgd?.bitmap
-        if (base == null) { warped.recycle(); return -1 }
+        // ทับลงบนภาพพื้นหลังตั้งต้น (patch ที่ลบตัวอักษรแล้ว) — เก็บ base ไว้ที่ tag เพื่อไม่ให้รอบอัปเดตซ้อนทับข้อความเก่า
+        val saved = tv.getTag(R.id.overlay_base) as? Bitmap
+        val base = saved?.takeIf { !it.isRecycled } ?: (tv.background as? android.graphics.drawable.BitmapDrawable)?.bitmap
+        if (base == null || base.isRecycled) { warped.recycle(); return -1 }
+        if (saved == null) tv.setTag(R.id.overlay_base, base)
         val comp = Bitmap.createBitmap(base.width, base.height, Bitmap.Config.ARGB_8888)
         val cc = Canvas(comp)
         cc.drawBitmap(base, 0f, 0f, null)
         cc.drawBitmap(warped, null, Rect(0, 0, comp.width, comp.height), Paint(Paint.FILTER_BITMAP_FLAG))
         warped.recycle()
         tv.background = android.graphics.drawable.BitmapDrawable(resources, comp).apply { isFilterBitmap = false }
-        if (base !== comp) base.recycle()
         tv.text = text
         if (shownBefore) return 0
         if (fade) {
@@ -786,7 +786,11 @@ class OverlayService : Service() {
         if (item != null && Prefs.perspective3d && item.persp > 0.10f && item.quadNorm != null) {
             val pr = placePerspective(tv, item, text, fade, shown)
             if (pr >= 0) return pr == 1
-            // warp ไม่สำเร็จ -> คืนสีข้อความปกติแล้วตกไปวางแบบแบนด้านล่าง
+            // warp ไม่สำเร็จ -> คืนพื้นหลัง/สีข้อความปกติแล้วตกไปวางแบบแบนด้านล่าง (ไม่ให้ข้อความ warp เก่าซ้อนอยู่)
+            val base = tv.getTag(R.id.overlay_base) as? Bitmap
+            if (base != null && !base.isRecycled) {
+                tv.background = android.graphics.drawable.BitmapDrawable(resources, base).apply { isFilterBitmap = false }
+            }
             tv.setTextColor(inkColor(item.bg, item.ink))
         }
         val lp = tv.layoutParams; val w = lp.width; val h = lp.height; val bold = Prefs.bold
@@ -802,7 +806,7 @@ class OverlayService : Service() {
             tv.alpha = 0f; tv.visibility = View.VISIBLE
             tv.animate().alpha(1f).setDuration(130).start()
         } else { tv.alpha = 1f; tv.visibility = View.VISIBLE }
-        return 1
+        return true
     }
 
     private fun luma(c: Int) = 0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c)

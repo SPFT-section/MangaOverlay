@@ -156,8 +156,12 @@ class Tracker(private val sw: Int, private val sh: Int) {
             while (dy <= search) {
                 var dx = -search
                 while (dx <= search) {
-                    val s = sad(px, py, dx, dy, best)
-                    if (s < best) { best = s; bx = dx; by = dy }
+                    // ต้องเช็กขอบก่อนคำนวณ SAD: รอบค้นหากว้างกว่า margin ของจุดกริดได้
+                    val nx = px + dx; val ny = py + dy
+                    if (nx - pr >= 0 && ny - pr >= 0 && nx + pr < sw && ny + pr < sh) {
+                        val s = sad(px, py, dx, dy, best)
+                        if (s < best) { best = s; bx = dx; by = dy }
+                    }
                     dx += 4
                 }
                 dy += 4
@@ -193,8 +197,8 @@ class Tracker(private val sw: Int, private val sh: Int) {
                 val n1 = buildPoints(p, mask, 12, 16, 34, 8, 7.0)
                 res = trackWith(p, cur, n1, 8, 24)
                 if (res == null) {
-                    // หน้าพื้นเรียบ/ขาว: ลองแพตช์ใหญ่ค้นกว้างอีกครั้ง
-                    val n2 = buildPoints(p, mask, 6, 4, 48, 18, 3.0)
+                    // หน้าพื้นเรียบ/ขาว: ลองแพตช์ใหญ่ค้นกว้างอีกครั้ง (margin ต้อง >= patchR 18 + search 32)
+                    val n2 = buildPoints(p, mask, 6, 4, 56, 18, 3.0)
                     res = trackWith(p, cur, n2, 18, 32)
                 }
             }
