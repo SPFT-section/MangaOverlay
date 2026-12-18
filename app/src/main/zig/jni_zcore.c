@@ -160,3 +160,125 @@ Java_com_sunmind_mangaoverlay_Native_fillMasked(JNIEnv *env, jobject thiz, jintA
     if (ac != NULL) ENV->ReleaseFloatArrayElements(env, acc, ac, JNI_ABORT);
     if (wtt != NULL) ENV->ReleaseFloatArrayElements(env, wt, wtt, JNI_ABORT);
 }
+
+extern void zErode(const uint8_t *m, size_t w, size_t h, size_t r, uint8_t *out, int32_t *run);
+extern void zColorAdaptive(const uint32_t *argb, size_t w, size_t h, size_t win, int32_t minDist,
+                           int32_t minLuma, uint8_t *dark, uint8_t *light, int32_t *col);
+extern void zFillHarmonic(uint32_t *argb, size_t w, size_t h, const uint8_t *m, float *acc,
+                          float *acc2, size_t iters, uint8_t *dil, int32_t *run);
+extern size_t zTrackStep(const uint8_t *prev, const uint8_t *cur, size_t w, size_t h,
+                         const int32_t *cx, const int32_t *cy, size_t nPts, int32_t patchR,
+                         int32_t search, int32_t *outDx, int32_t *outDy);
+extern double zFrameDiff(const uint8_t *a, const uint8_t *b, size_t n);
+extern void zGrayDown(const uint8_t *src, size_t rowStride, size_t pixStride, size_t w, size_t h,
+                      size_t q, uint8_t *out, size_t sw, size_t sh);
+
+JNIEXPORT void JNICALL
+Java_com_sunmind_mangaoverlay_Native_erode(JNIEnv *env, jobject thiz, jbyteArray m, jint w,
+                                           jint h, jint r, jbyteArray out, jintArray run) {
+    (void)thiz;
+    jbyte *mm = ENV->GetByteArrayElements(env, m, NULL);
+    jbyte *oo = ENV->GetByteArrayElements(env, out, NULL);
+    jint *rr = ENV->GetIntArrayElements(env, run, NULL);
+    if (mm != NULL && oo != NULL && rr != NULL)
+        zErode((const uint8_t *)mm, (size_t)w, (size_t)h, (size_t)r, (uint8_t *)oo, (int32_t *)rr);
+    if (mm != NULL) ENV->ReleaseByteArrayElements(env, m, mm, JNI_ABORT);
+    if (oo != NULL) ENV->ReleaseByteArrayElements(env, out, oo, 0);
+    if (rr != NULL) ENV->ReleaseIntArrayElements(env, run, rr, JNI_ABORT);
+}
+
+JNIEXPORT void JNICALL
+Java_com_sunmind_mangaoverlay_Native_colorAdaptive(JNIEnv *env, jobject thiz, jintArray argb,
+                                                   jint w, jint h, jint win, jint minDist,
+                                                   jint minLuma, jbyteArray dark, jbyteArray light,
+                                                   jintArray col) {
+    (void)thiz;
+    jint *a = ENV->GetIntArrayElements(env, argb, NULL);
+    jbyte *d = ENV->GetByteArrayElements(env, dark, NULL);
+    jbyte *l = ENV->GetByteArrayElements(env, light, NULL);
+    jint *c = ENV->GetIntArrayElements(env, col, NULL);
+    if (a != NULL && d != NULL && l != NULL && c != NULL)
+        zColorAdaptive((const uint32_t *)a, (size_t)w, (size_t)h, (size_t)win, (int32_t)minDist,
+                       (int32_t)minLuma, (uint8_t *)d, (uint8_t *)l, (int32_t *)c);
+    if (a != NULL) ENV->ReleaseIntArrayElements(env, argb, a, JNI_ABORT);
+    if (d != NULL) ENV->ReleaseByteArrayElements(env, dark, d, 0);
+    if (l != NULL) ENV->ReleaseByteArrayElements(env, light, l, 0);
+    if (c != NULL) ENV->ReleaseIntArrayElements(env, col, c, JNI_ABORT);
+}
+
+JNIEXPORT void JNICALL
+Java_com_sunmind_mangaoverlay_Native_fillHarmonic(JNIEnv *env, jobject thiz, jintArray argb,
+                                                  jint w, jint h, jbyteArray m, jfloatArray acc,
+                                                  jfloatArray acc2, jint iters, jbyteArray dil,
+                                                  jintArray run) {
+    (void)thiz;
+    jint *a = ENV->GetIntArrayElements(env, argb, NULL);
+    jbyte *mm = ENV->GetByteArrayElements(env, m, NULL);
+    jfloat *ac = ENV->GetFloatArrayElements(env, acc, NULL);
+    jfloat *ac2 = ENV->GetFloatArrayElements(env, acc2, NULL);
+    jbyte *dl = ENV->GetByteArrayElements(env, dil, NULL);
+    jint *rr = ENV->GetIntArrayElements(env, run, NULL);
+    if (a != NULL && mm != NULL && ac != NULL && ac2 != NULL && dl != NULL && rr != NULL)
+        zFillHarmonic((uint32_t *)a, (size_t)w, (size_t)h, (const uint8_t *)mm, (float *)ac,
+                      (float *)ac2, (size_t)iters, (uint8_t *)dl, (int32_t *)rr);
+    if (a != NULL) ENV->ReleaseIntArrayElements(env, argb, a, 0);
+    if (mm != NULL) ENV->ReleaseByteArrayElements(env, m, mm, JNI_ABORT);
+    if (ac != NULL) ENV->ReleaseFloatArrayElements(env, acc, ac, JNI_ABORT);
+    if (ac2 != NULL) ENV->ReleaseFloatArrayElements(env, acc2, ac2, JNI_ABORT);
+    if (dl != NULL) ENV->ReleaseByteArrayElements(env, dil, dl, JNI_ABORT);
+    if (rr != NULL) ENV->ReleaseIntArrayElements(env, run, rr, JNI_ABORT);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_sunmind_mangaoverlay_Native_trackStep(JNIEnv *env, jobject thiz, jbyteArray prev,
+                                               jbyteArray cur, jint w, jint h, jintArray cx,
+                                               jintArray cy, jint nPts, jint patchR, jint search,
+                                               jintArray outDx, jintArray outDy) {
+    (void)thiz;
+    jbyte *p = ENV->GetByteArrayElements(env, prev, NULL);
+    jbyte *cu = ENV->GetByteArrayElements(env, cur, NULL);
+    jint *x = ENV->GetIntArrayElements(env, cx, NULL);
+    jint *y = ENV->GetIntArrayElements(env, cy, NULL);
+    jint *odx = ENV->GetIntArrayElements(env, outDx, NULL);
+    jint *ody = ENV->GetIntArrayElements(env, outDy, NULL);
+    jint cnt = 0;
+    if (p != NULL && cu != NULL && x != NULL && y != NULL && odx != NULL && ody != NULL)
+        cnt = (jint)zTrackStep((const uint8_t *)p, (const uint8_t *)cu, (size_t)w, (size_t)h,
+                               (const int32_t *)x, (const int32_t *)y, (size_t)nPts,
+                               (int32_t)patchR, (int32_t)search, (int32_t *)odx, (int32_t *)ody);
+    if (p != NULL) ENV->ReleaseByteArrayElements(env, prev, p, JNI_ABORT);
+    if (cu != NULL) ENV->ReleaseByteArrayElements(env, cur, cu, JNI_ABORT);
+    if (x != NULL) ENV->ReleaseIntArrayElements(env, cx, x, JNI_ABORT);
+    if (y != NULL) ENV->ReleaseIntArrayElements(env, cy, y, JNI_ABORT);
+    if (odx != NULL) ENV->ReleaseIntArrayElements(env, outDx, odx, 0);
+    if (ody != NULL) ENV->ReleaseIntArrayElements(env, outDy, ody, 0);
+    return cnt;
+}
+
+JNIEXPORT jdouble JNICALL
+Java_com_sunmind_mangaoverlay_Native_frameDiff(JNIEnv *env, jobject thiz, jbyteArray a,
+                                               jbyteArray b) {
+    (void)thiz;
+    const jsize n = ENV->GetArrayLength(env, a);
+    jbyte *aa = ENV->GetByteArrayElements(env, a, NULL);
+    jbyte *bb = ENV->GetByteArrayElements(env, b, NULL);
+    double d = 0;
+    if (aa != NULL && bb != NULL && n > 0)
+        d = zFrameDiff((const uint8_t *)aa, (const uint8_t *)bb, (size_t)n);
+    if (aa != NULL) ENV->ReleaseByteArrayElements(env, a, aa, JNI_ABORT);
+    if (bb != NULL) ENV->ReleaseByteArrayElements(env, b, bb, JNI_ABORT);
+    return d;
+}
+
+JNIEXPORT void JNICALL
+Java_com_sunmind_mangaoverlay_Native_grayDown(JNIEnv *env, jobject thiz, jobject buffer,
+                                              jint rowStride, jint pixStride, jint w, jint h,
+                                              jint q, jbyteArray out, jint sw, jint sh) {
+    (void)thiz;
+    void *src = ENV->GetDirectBufferAddress(env, buffer);
+    jbyte *o = ENV->GetByteArrayElements(env, out, NULL);
+    if (src != NULL && o != NULL)
+        zGrayDown((const uint8_t *)src, (size_t)rowStride, (size_t)pixStride, (size_t)w,
+                  (size_t)h, (size_t)q, (uint8_t *)o, (size_t)sw, (size_t)sh);
+    if (o != NULL) ENV->ReleaseByteArrayElements(env, out, o, 0);
+}

@@ -40,6 +40,33 @@ object Native {
 
     external fun fillMasked(argb: IntArray, w: Int, h: Int, m: ByteArray, acc: FloatArray, wt: FloatArray)
 
+    external fun erode(m: ByteArray, w: Int, h: Int, r: Int, out: ByteArray, run: IntArray)
+
+    /** หน้ากากระยะสีเฉพาะที่: col = IntArray(3*w) ผลรวม RGB รายคอลัมน์ (scratch จาก Buf) */
+    external fun colorAdaptive(
+        argb: IntArray, w: Int, h: Int, win: Int, minDist: Int, minLuma: Int,
+        dark: ByteArray, light: ByteArray, col: IntArray
+    )
+
+    /** เติมลบแบบฮาร์มอนิก: acc/acc2 = FloatArray(3n) สลับบัฟเฟอร์, dil = ByteArray(n), run = IntArray(w) */
+    external fun fillHarmonic(
+        argb: IntArray, w: Int, h: Int, m: ByteArray, acc: FloatArray, acc2: FloatArray,
+        iters: Int, dil: ByteArray, run: IntArray
+    )
+
+    /** จับคู่แพตช์ SAD หยาบ->ละเอียด: คืนจำนวนจุดที่จับคู่ได้, เขียน dx/dy ลง outDx/outDy */
+    external fun trackStep(
+        prev: ByteArray, cur: ByteArray, w: Int, h: Int, cx: IntArray, cy: IntArray,
+        nPts: Int, patchR: Int, search: Int, outDx: IntArray, outDy: IntArray
+    ): Int
+
+    external fun frameDiff(a: ByteArray, b: ByteArray): Double
+
+    external fun grayDown(
+        buffer: java.nio.ByteBuffer, rowStride: Int, pixStride: Int, w: Int, h: Int,
+        q: Int, out: ByteArray, sw: Int, sh: Int
+    )
+
     /**
      * บัฟเฟอร์ชั่วคราวของภาพหนึ่งขนาด ใช้ซ้ำทุกเฟรม (ภาพหน้าจอขนาดเดิมตลอด)
      * จึงไม่เกิด GC ของอาร์เรย์หลายเมกะไบต์ทุกครั้งที่สแกน
@@ -56,11 +83,32 @@ object Native {
         val ids = IntArray(cclN)
         val stats = IntArray(CAP * 5)
         val col = DoubleArray(w * 2)
+        val colC = IntArray(w * 3)
         val run = IntArray(w)
 
         companion object {
             /** จำนวนก้อนสูงสุดที่เก็บ (หน้าหนังสือจริงมีหลักพัน) เกินนี้ตัดทิ้งอย่างปลอดภัย */
             const val CAP = 32768
+        }
+    }
+
+    /**
+     * พูลบัฟเฟอร์รายขนาด: สแกนหนึ่งงานถือ Buf หนึ่งตัวตลอดงาน (รวมตอนวาด crop/สร้าง patch)
+     * แล้วคืนตอนเสร็จ จึงเลิกต้องล็อก Mutex ทั่วทั้งการสแกน — งานถัดไปใช้ Buf ตัวใหม่/ตัวว่างได้ทันที
+     * เก็บตัวว่างไว้สูงสุด 1 ตัวต่อขนาด (กันหน่วยความจำบวม: Buf เต็มจอ ≈ 34MB ที่ 1080x2400)
+     */
+    object Pool {
+        private val idle = HashMap<Long, Buf>()
+
+        private fun key(w: Int, h: Int): Long = (w.toLong() shl 32) or (h.toLong() and 0xffffffffL)
+
+        @Synchronized
+        fun acquire(w: Int, h: Int): Buf = idle.remove(key(w, h)) ?: Buf(w, h)
+
+        @Synchronized
+        fun release(b: Buf) {
+            val k = key(b.w, b.h)
+            if (!idle.containsKey(k)) idle[k] = b
         }
     }
 
